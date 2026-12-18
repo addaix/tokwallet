@@ -12,8 +12,7 @@ Three constructors ship:
   ``claude -p`` per call through :func:`aix.claude_cli.claude_cli_complete` (the ``claude``
   extra). It refuses a login that would bill an API key, and refuses when a variable would
   route the call elsewhere, so a plan source can never fall back to spending money.
-- :func:`anthropic_key`: an Anthropic API key (such as the Console organisation that a
-  Claude plan's monthly API credits are linked to), read from a file only the owner can
+- :func:`anthropic_key`: an Anthropic API key, read from a file only the owner can
   read, over plain HTTPS with the standard library. It counts in dollars, and gives the
   wallet each call's worst case before it is sent, so a dollar cap is never crossed.
 - :func:`callable_source`: any function, for an API the wallet has no constructor for, a
@@ -27,7 +26,6 @@ source's own error text is never passed on.
 from __future__ import annotations
 
 import json
-import math
 import os
 import re
 import socket
@@ -351,11 +349,15 @@ ANTHROPIC_PRICES: dict[str, dict] = {
 ANTHROPIC_ALIASES = {"haiku": "claude-haiku-5-5", "sonnet": "claude-sonnet-5-5", "opus": "claude-opus-5-5"}
 ANTHROPIC_API = "https://api.anthropic.com"
 ANTHROPIC_VERSION = "2023-06-01"
+#: The request fields ``params`` may add. None of them bills beyond the prompt and
+#: ``max_tokens`` (thinking counts toward ``max_tokens``); tools, server tools, a service
+#: tier or a cache setting could, so they are refused rather than left out of the estimate.
+ANTHROPIC_PARAMS = frozenset(
+    {"output_config", "thinking", "temperature", "top_p", "top_k", "stop_sequences", "metadata"}
+)
 #: Cache tokens are counted at twice the input price (the dearest cache write): the source
 #: never asks for caching, so any it sees are priced from above, never from below.
 _CACHE_FACTOR = 2.0
-#: Tokens per character assumed by a worst-case estimate (one per character, plus a margin).
-_EST_TOKENS_PER_CHAR, _EST_OVERHEAD_TOKENS = 1.0, 64
 
 
 def token_cost(price: Mapping, *, input_tokens: int, output_tokens: int, cache_tokens: int = 0) -> float:
@@ -371,28 +373,51 @@ def token_cost(price: Mapping, *, input_tokens: int, output_tokens: int, cache_t
     return (input_tokens * per_in + cache_tokens * per_in * _CACHE_FACTOR + output_tokens * per_out) / 1e6
 
 
+def _plain_key(text: str) -> bool:
+    return bool(text) and text.isascii() and text.isprintable() and not any(c.isspace() for c in text)
+
+
 def key_file_reader(path: Union[str, os.PathLike]) -> Callable[[], str]:
     """A function that reads an API key from ``path``, refusing (``no_source``) a file that
-    is missing, empty, or readable by anyone but its owner (``chmod 600``). The key is read
-    at each call, so replacing the file rotates it; it never appears in an error."""
+    is missing, a symbolic link, not owned by this user, readable by anyone else (``chmod
+    600``), or not one key on one line of printable ASCII. The key is read at each call, so
+    replacing the file rotates it; it never appears in an error."""
     key_path = Path(os.path.expanduser(str(path)))
 
     def read() -> str:
-        if not key_path.is_file():
-            raise Refused("no_source", f"no key file at {key_path}")
-        if key_path.stat().st_mode & (stat.S_IRWXG | stat.S_IRWXO):
-            raise Refused("no_source", f"the key file {key_path} is readable by others: chmod 600 it")
-        key = key_path.read_text(encoding="utf-8").strip()
-        if not key:
-            raise Refused("no_source", f"the key file {key_path} is empty")
+        try:
+            fd = os.open(key_path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+        except OSError:
+            raise Refused(
+                "no_source", f"no readable key file at {key_path} (a symbolic link is refused)"
+            ) from None
+        with os.fdopen(fd, "rb") as f:
+            st = os.fstat(f.fileno())
+            if not stat.S_ISREG(st.st_mode):
+                raise Refused("no_source", f"the key file {key_path} is not a plain file")
+            if hasattr(os, "getuid") and st.st_uid != os.getuid():
+                raise Refused("no_source", f"the key file {key_path} belongs to another user")
+            if st.st_mode & (stat.S_IRWXG | stat.S_IRWXO):
+                raise Refused("no_source", f"the key file {key_path} is readable by others: chmod 600 it")
+            key = f.read().decode("utf-8", errors="replace").strip()
+        if not _plain_key(key):
+            key = ""  # nothing of it stays in this frame
+            raise Refused("no_source", f"the key file {key_path} does not hold one key on one line")
         return key
 
     return read
 
 
+class NotSent(ConnectionError):
+    """The request never left this machine (no connection was made): nothing was billed."""
+
+
 def https_post(url: str, *, headers: Mapping[str, str], body: bytes, timeout: float) -> tuple[int, bytes]:
-    """POST ``body`` to ``url``: ``(status, response body)``, for any status. A network
-    failure raises ``OSError`` (``TimeoutError`` once the request may have left)."""
+    """POST ``body`` to ``url``: ``(status, response body)``, for any status.
+
+    Raises :class:`NotSent` when no connection could be made; any other error (a timeout,
+    a connection dropped while waiting, a broken answer) means the request may have been
+    received, and billed."""
     req = urllib.request.Request(url, data=body, headers=dict(headers), method="POST")
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
@@ -402,7 +427,7 @@ def https_post(url: str, *, headers: Mapping[str, str], body: bytes, timeout: fl
     except urllib.error.URLError as e:
         if isinstance(e.reason, (socket.timeout, TimeoutError)):
             raise TimeoutError("timed out") from None
-        raise
+        raise NotSent(type(e.reason).__name__) from None
 
 
 #: An Anthropic error, by HTTP status, as one of byok's codes. 400 is ``no_credit`` when
@@ -418,20 +443,36 @@ _ANTHROPIC_STATUS = {
     529: "busy",
 }
 _CREDIT_WORDS = re.compile(r"credit balance|billing|purchase credits|spend limit", re.IGNORECASE)
+#: The error types Anthropic documents; any other is written down as ``unknown``.
+_ANTHROPIC_ERRORS = frozenset(
+    {
+        "invalid_request_error",
+        "authentication_error",
+        "permission_error",
+        "not_found_error",
+        "request_too_large",
+        "rate_limit_error",
+        "api_error",
+        "overloaded_error",
+        "billing_error",
+        "timeout_error",
+    }
+)
 
 
-def _anthropic_refusal(status: int, raw: bytes) -> Refused:
+def _anthropic_refusal(status: int, raw: bytes) -> tuple[str, str]:
+    """``(code, detail)`` for an error answer; the detail holds no words of the answer."""
     try:
-        err = json.loads(raw or b"{}").get("error") or {}
-    except ValueError:
-        err = {}
-    kind = str(err.get("type", ""))
-    said = str(err.get("message", ""))
+        err = json.loads(raw or b"{}").get("error")
+    except (ValueError, AttributeError):
+        err = None
+    err = err if isinstance(err, dict) else {}
+    kind, said = str(err.get("type", "")), str(err.get("message", ""))
     if kind == "billing_error" or (status == 400 and _CREDIT_WORDS.search(said)):
         code = "no_credit"
     else:
         code = _ANTHROPIC_STATUS.get(status, "busy" if status >= 500 else "failed")
-    return Refused(code, f"Anthropic answered {status} {kind}".strip())
+    return code, f"Anthropic answered {int(status)} {kind if kind in _ANTHROPIC_ERRORS else 'unknown'}"
 
 
 def anthropic_key(
@@ -453,11 +494,11 @@ def anthropic_key(
 ) -> Source:
     """An Anthropic API key, as a source counted in dollars.
 
-    The key comes from ``key_file`` (mode 600; :func:`key_file_reader`), never from the
-    environment, and is sent only as the ``x-api-key`` header to ``base_url`` (HTTPS only):
-    it is never in an error, the record or the source's repr. One call is one Messages
-    request (``post`` is the HTTP seam, default :func:`https_post`), never retried, so one
-    counted call is at most one billed request.
+    The key comes from ``key_file`` (:func:`key_file_reader`), never from the environment,
+    and is sent only as the ``x-api-key`` header to ``base_url`` (default Anthropic's API;
+    HTTPS only): it is never in an error, the record or the source's repr. One call is one
+    Messages request (``post`` is the HTTP seam, default :func:`https_post`), never
+    retried, so one counted call is at most one billed request.
 
     ``models``: the names a grant may ask for (the first is the default, Haiku); a short
     name is looked up in ``aliases`` (default :data:`ANTHROPIC_ALIASES`), and the model must
@@ -465,70 +506,97 @@ def anthropic_key(
     extends) or the call is refused with ``model``: a call the wallet cannot price is a call
     it cannot cap. ``max_tokens`` is the output cap when a request gives none (thinking
     counts toward it). ``params`` are added to each request body (``{"output_config":
-    {"effort": "low"}}``, say); they cannot replace the model, messages or output cap.
+    {"effort": "low"}}``, say), only among :data:`ANTHROPIC_PARAMS`.
 
-    Before a call, :attr:`Source.estimate` gives its worst case: every prompt character a
-    token, plus ``max_tokens`` of output, at the model's price.
+    Before a call, :attr:`Source.estimate` gives its worst case: every byte of the request
+    body a token, plus ``max_tokens`` of output, at the model's price. A call whose answer
+    may have been billed but cannot be read keeps that worst case on the record.
 
-    Defaults follow the provider's terms as read on 2026-12-18 (not legal advice): an API
-    key is the documented way for an owner's apps and work, a client's included
-    (``purposes`` all three), and may answer a page the owner grants (``pages``).
+    Defaults follow a reading of the provider's terms on 2026-12-18, not legal advice: API
+    keys are governed by Anthropic's Commercial Terms, not the consumer terms
+    (https://www.anthropic.com/legal/consumer-terms/US), so a key may serve work billed to a
+    client (``purposes`` all three) and a page the owner grants (``pages``). Sending a
+    client's data through a key remains the owner's decision under the client's agreement
+    and Anthropic's data processing terms.
     """
     if not base_url.startswith("https://"):
         raise ValueError(f"source {id!r}: base_url must be https, not {base_url!r}")
+    unpriced = sorted(set(params or {}) - ANTHROPIC_PARAMS)
+    if unpriced:
+        raise ValueError(
+            f"source {id!r}: params {unpriced} could bill beyond the estimate; allowed: {sorted(ANTHROPIC_PARAMS)}"
+        )
     if secret is None:
         if key_file is None:
             raise ValueError(f"source {id!r}: name the key's file (key_file), readable only by its owner")
         secret = key_file_reader(key_file)
     table = {**ANTHROPIC_PRICES, **(prices or {})}
     names = dict(ANTHROPIC_ALIASES if aliases is None else aliases)
-    extra = {
-        k: v for k, v in (params or {}).items() if k not in ("model", "messages", "max_tokens", "system")
-    }
+    extra = dict(params or {})
     url = base_url.rstrip("/") + "/v1/messages"
 
-    def resolve(request: Request) -> tuple[str, Mapping]:
+    def resolve(request: Request) -> tuple[str, Mapping, dict]:
         model = request.model or (models[0] if models else "haiku")
         model = names.get(model, model)
         if model not in table:
             raise Refused("model", f"no price for {model!r}: add it to the source's prices")
-        return model, table[model]
-
-    def estimate(request: Request) -> float:
-        _, price = resolve(request)
-        chars = len(request.prompt) + len(request.system or "")
-        prompt = math.ceil(chars * _EST_TOKENS_PER_CHAR) + _EST_OVERHEAD_TOKENS
-        return token_cost(price, input_tokens=prompt, output_tokens=request.max_tokens or max_tokens)
-
-    def check() -> None:
-        secret()
-
-    def call(request: Request) -> Spent:
-        model, price = resolve(request)
         body = {**extra, "model": model, "max_tokens": request.max_tokens or max_tokens}
         if request.system:
             body["system"] = request.system
         body["messages"] = [{"role": "user", "content": request.prompt}]
-        headers = {
-            "x-api-key": secret(),
-            "anthropic-version": ANTHROPIC_VERSION,
-            "content-type": "application/json",
-        }
+        return model, table[model], body
+
+    def estimate(request: Request) -> float:
+        _, price, body = resolve(request)
+        size = len(json.dumps(body, ensure_ascii=False).encode("utf-8"))
+        return token_cost(price, input_tokens=size, output_tokens=body["max_tokens"])
+
+    def check() -> None:
+        secret()
+
+    def exchange(body: dict) -> tuple:
+        """Send one request: ``("ok", answer)`` or ``("refused", code, detail, maybe_billed)``.
+
+        The key and the raw answer live only in this frame, which has returned before any
+        error is raised, so no traceback or exception chain carries them."""
+        try:
+            headers = {
+                "x-api-key": secret(),
+                "anthropic-version": ANTHROPIC_VERSION,
+                "content-type": "application/json",
+            }
+        except Refused as e:
+            return ("refused", e.code, e.detail, False)
         try:
             status, raw = post(url, headers=headers, body=json.dumps(body).encode(), timeout=timeout_s)
+        except NotSent as e:
+            return ("refused", "busy", f"could not reach the API ({e})", False)
         except TimeoutError:
-            raise Refused("busy", f"no answer within {timeout_s:g} s", maybe_billed=True) from None
-        except OSError as e:
-            raise Refused("busy", f"could not reach Anthropic ({type(e).__name__})") from None
+            return ("refused", "busy", f"no answer within {timeout_s:g} s", True)
+        except Exception as e:  # sent, perhaps billed; an error's text may quote a header
+            return ("refused", "busy" if isinstance(e, OSError) else "failed", type(e).__name__, True)
+        finally:
+            headers = None
         if status != 200:
-            raise _anthropic_refusal(status, raw)
+            return ("refused", *_anthropic_refusal(status, raw), False)
         try:
-            out = json.loads(raw)
+            answer = json.loads(raw)
         except ValueError:
-            raise Refused("failed", "Anthropic's answer was not JSON", maybe_billed=True) from None
-        usage = out.get("usage") or {}
-        tokens_in = int(usage.get("input_tokens") or 0)
-        tokens_out = int(usage.get("output_tokens") or 0)
+            answer = None
+        usage = answer.get("usage") if isinstance(answer, dict) else None
+        if not isinstance(usage, dict) or "input_tokens" not in usage or "output_tokens" not in usage:
+            return ("refused", "failed", "the answer did not say what it used", True)
+        return ("ok", answer)
+
+    def call(request: Request) -> Spent:
+        model, price, body = resolve(request)
+        result = exchange(body)
+        if result[0] == "refused":
+            _, code, detail, maybe = result
+            raise Refused(code, detail, maybe_billed=maybe)
+        out = result[1]
+        usage = out["usage"]
+        tokens_in, tokens_out = int(usage["input_tokens"] or 0), int(usage["output_tokens"] or 0)
         cache = int(usage.get("cache_creation_input_tokens") or 0) + int(
             usage.get("cache_read_input_tokens") or 0
         )
@@ -582,6 +650,8 @@ __all__ = [
     "SOURCE_KINDS",
     "anthropic_key",
     "ANTHROPIC_PRICES",
+    "ANTHROPIC_PARAMS",
+    "NotSent",
     "ANTHROPIC_ALIASES",
     "token_cost",
     "key_file_reader",

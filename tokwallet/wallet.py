@@ -92,7 +92,9 @@ class Wallet:
     overriding) the file's. ``ledger``: the spend record, any ``MutableMapping`` (default:
     JSON files under :data:`DFLT_LEDGER_DIR`) or a ``UsageLedger``. ``lock_path``: a file
     locked while a call is gated and counted, so processes sharing a ledger cannot overrun
-    a cap (default: beside the default ledger; none for a ledger passed in). ``now``: the clock.
+    a cap (default: beside the default ledger; none for a ledger passed in, so a ledger on
+    disk that several processes share needs one). ``now``: the clock. A grant that lists a
+    source counted in dollars must have a ``usd`` cap: the file is refused otherwise.
     """
 
     def __init__(
@@ -137,7 +139,14 @@ class Wallet:
         sources = sources_from(config, kinds=self._kinds)
         sources.update(self._extra)
         self.sources: dict[str, Source] = sources
-        self.grants: dict[str, Grant] = grants_from(config, source_ids=sources)
+        grants = grants_from(config, source_ids=sources)
+        for g in grants.values():
+            paid = [sid for sid in g.sources if sid in sources and sources[sid].unit == "usd"]
+            if paid and not any(c.usd is not None for c in g.caps):
+                raise ValueError(
+                    f"grant {g.consumer!r}: source {paid[0]!r} spends dollars, so the grant needs a usd cap"
+                )
+        self.grants: dict[str, Grant] = grants
         self._stamp = stamp
 
     def grant(self, consumer: str) -> Grant:
@@ -288,9 +297,13 @@ class Wallet:
                 billed = {"cost_usd": held or 0.0, "cost_unknown": True}
             self.ledger.record({**entry, **billed, "status": "refused", "code": e.code})
             raise
-        except Exception as e:  # a source's own words are never passed on
+        except Exception as e:  # a source's own words are never passed on, nor chained
+            failure = type(e).__name__
+        else:
+            failure = None
+        if failure is not None:
             self.ledger.record({**entry, "status": "error", "code": "failed"})
-            raise Refused("failed", type(e).__name__) from None
+            raise Refused("failed", failure)
         self.ledger.record({**entry, **self._spent_fields(src, spent, chosen), "status": "done"})
         return spent
 
