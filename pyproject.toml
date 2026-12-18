@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "tokwallet"
-version = "0.0.1"
+version = "0.0.2"
 description = "Spend your own AI (and other API) capacity per consumer: sources, grants, caps and a spend record"
 readme = "README.md"
 requires-python = ">=3.10"

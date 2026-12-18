@@ -45,7 +45,8 @@ def kinds(calls=None, cost=0.01, fail=None):
 
 
 def config(**grant):
-    g = {"sources": ["a"], "caps": [{"calls": 3, "per": "day"}], **grant}
+    # the stub counts in dollars, so every grant on it needs a usd cap (here one never reached)
+    g = {"sources": ["a"], "caps": [{"calls": 3, "per": "day"}, {"usd": 100, "per": "month"}], **grant}
     return {
         "sources": {"a": {"kind": "stub"}, "b": {"kind": "stub", "models": ["other"]}},
         "grants": {"digest": g},
@@ -179,7 +180,7 @@ def test_an_origin_granted_twice_is_refused():
     cfg = config(origins=["https://a.example.org"])
     cfg["grants"]["other"] = {
         "sources": ["a"],
-        "caps": [{"calls": 1, "per": "day"}],
+        "caps": [{"calls": 1, "per": "day"}, {"usd": 100, "per": "month"}],
         "origins": ["https://a.example.org"],
     }
     with pytest.raises(ValueError, match="both"):
@@ -212,3 +213,19 @@ def test_the_default_ledger_and_its_lock_live_under_the_data_folder(tmp_path, mo
     w.spend("digest", "x")
     assert (tmp_path / ".local/share/tokwallet/ledger.lock").exists()
     assert list((tmp_path / ".local/share/tokwallet/ledger/digest/2026-12").iterdir())
+
+
+def test_a_grant_on_a_dollar_source_without_a_dollar_cap_is_refused():
+    with pytest.raises(ValueError, match="usd cap"):
+        Wallet(config(caps=[{"calls": 3, "per": "day"}]), kinds=kinds(), ledger={}, now=at())
+    plan = config(caps=[{"calls": 3, "per": "day"}])  # a plan (unit none) needs no dollar cap
+    Wallet(
+        plan, kinds={"stub": lambda sid, **kw: kinds()["stub"](sid, unit="none", **kw)}, ledger={}, now=at()
+    )
+
+
+def test_a_failing_source_leaves_no_chained_exception():
+    w = Wallet(config(), kinds=kinds(fail=RuntimeError(f"server said {PROMPT_MARK}")), ledger={}, now=at())
+    with pytest.raises(Refused) as e:
+        w.spend("digest", "x")
+    assert e.value.__context__ is None and e.value.__cause__ is None

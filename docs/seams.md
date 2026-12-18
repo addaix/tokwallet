@@ -15,7 +15,7 @@ The boundaries v0.0.1 commits to. Later work adds at one of these.
 
 | # | Seam | v1 default | Replacement it was declared for |
 |---|---|---|---|
-| 1 | `kinds`: the source constructors a wallet file may name | `{"claude-plan": claude_plan}` | an API-key source and a local-model source through `aix` (`aix.chat` routes `anthropic/...`, `ollama/...`); a Codex CLI or Copilot CLI plan source; a `fuel/1` client, so one machine's consumer can spend another machine's wallet |
+| 1 | `kinds`: the source constructors a wallet file may name | `{"claude-plan": claude_plan, "anthropic-key": anthropic_key}` (the key source is standard library only: `post` is its HTTP seam, `secret` its key seam) | other providers' keys and a local-model source through `aix` (`aix.chat` routes `openai/...`, `ollama/...`); a Codex CLI or Copilot CLI plan source; a `fuel/1` client, so one machine's consumer can spend another machine's wallet |
 | 2 | `sources`: sources built in code | none | any function, `callable_source(...)`: a non-AI API sold by credits, a local service, a stand-in in tests |
 | 3 | `config`: the grants | the owner's JSON file, re-read when it changes | a section of a host's settings (the mapping is accepted as is) |
 | 4 | `ledger`: the spend record's store | `dol` JSON files under `~/.local/share/tokwallet/ledger/` | any `dol` store (SQLite, S3) behind the same `MutableMapping` |
@@ -28,13 +28,12 @@ The boundaries v0.0.1 commits to. Later work adds at one of these.
 - **The wire to pages.** It is byok's `fuel/1` (`addaix/byok`, `docs/endpoint.md`), served by `tokwallet.fuel` with the standard library. Not an OpenAI-compatible route: the providers' terms single that shape out.
 - **The refusal codes and sentences.** byok's codes, fixed sentences (`tokwallet.sources.SENTENCES`).
 - **A plugin loader or registry.** Kinds are a plain dict passed in.
-- **Prices.** A source reports its cost; the wallet does not keep a price table.
+- **Prices.** A source reports its cost, and may estimate it before the call (`Source.estimate`); the wallet keeps no price table. `anthropic-key` carries Anthropic's list prices with their URL and date (`ANTHROPIC_PRICES`, the same figures as `@addaix/byok`'s catalogue), extended by the source's `prices` in the wallet file.
 
 ## Declared, not built
 
 - A cap as a share of a plan's own window ("this consumer may use 20% of the weekly allowance"), from the plan's `rate_limit` events that `coact` already reads.
 - A cap across consumers per source, and a global kill switch other than editing the file.
-- Reserve then settle for an estimated cost (`per_call_cap` with `proposed_cost_usd`).
 - Stopping a running `claude -p` when a page cancels.
 - The ASGI form of the page surface for a server (i2mint/enlace_metering#21 asks for a metered `fuel/1` route: it is this module behind a server's login).
 

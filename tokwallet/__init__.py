@@ -23,15 +23,18 @@ Parts: :mod:`tokwallet.sources` (ways to pay), :mod:`tokwallet.grants` (the owne
 
 from tokwallet.grants import Cap, Grant, load_config
 from tokwallet.sources import (
+    ANTHROPIC_PRICES,
     PURPOSES,
     SOURCE_KINDS,
     Refused,
     Request,
     Source,
     Spent,
+    anthropic_key,
     callable_source,
     claude_login,
     claude_plan,
+    token_cost,
 )
 from tokwallet.wallet import Wallet
 
@@ -48,5 +51,8 @@ __all__ = [
     "callable_source",
     "claude_plan",
     "claude_login",
+    "anthropic_key",
+    "ANTHROPIC_PRICES",
+    "token_cost",
     "load_config",
 ]
