@@ -1,0 +1,91 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "tokwallet"
+version = "0.0.1"
+description = "Spend your own AI (and other API) capacity per consumer: sources, grants, caps and a spend record"
+readme = "README.md"
+requires-python = ">=3.10"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
+keywords = ["ai", "llm", "byok", "subscription", "budget", "quota", "metering", "wallet"]
+authors = [{ name = "Thor Whalen" }]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Developers",
+    "Operating System :: POSIX",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Software Development :: Libraries :: Python Modules",
+]
+# The gate and the record are enlace_metering's (dependency-free); the default record is
+# dol JSON files; the command line is cw. A source's own client is an extra.
+dependencies = ["enlace_metering", "dol", "cw"]
+
+[project.urls]
+Homepage = "https://github.com/addaix/tokwallet"
+
+[project.optional-dependencies]
+# The Claude plan source drives `claude -p` through aix.claude_cli.
+claude = ["aix"]
+dev = ["pytest", "aix"]
+
+# enlace_metering is not on PyPI yet: uv installs it from its repository.
+[tool.uv.sources]
+enlace_metering = { git = "https://github.com/i2mint/enlace_metering" }
+
+[tool.hatch.build.targets.wheel]
+packages = ["tokwallet"]
+
+[tool.pytest.ini_options]
+testpaths = ["tokwallet", "tests"]
+addopts = "--doctest-modules"
+doctest_optionflags = ["NORMALIZE_WHITESPACE", "ELLIPSIS"]
+
+[tool.ruff]
+line-length = 110
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "D100"]
+ignore = ["D203", "E501"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*" = ["D"]
+
+[tool.wads.ci]
+installer = "uv"
+project_name = "tokwallet"
+
+[tool.wads.ci.install]
+extras = "dev"
+
+[tool.wads.ci.testing]
+python_versions = ["3.10", "3.12"]
+pytest_args = ["-v", "--tb=short"]
+coverage_enabled = false
+test_on_windows = false
+
+[tool.wads.ci.build]
+sdist = true
+wheel = true
+
+[tool.wads.ci.publish]
+# Not on PyPI yet, nor is enlace_metering (a dependency): they are to be published together.
+enabled = false
+
+[tool.wads.ci.env]
+required_envvars = []
+test_envvars = []
+extra_envvars = []
+
+[tool.wads.ci.env.defaults]
+
+[tool.wads.ci.quality.ruff]
+enabled = true
+
+[tool.wads.ci.docs]
+enabled = false

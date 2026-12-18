@@ -1,0 +1,214 @@
+"""The wallet: grants, caps, the record, purposes and pages, on invented data."""
+
+import json
+from datetime import datetime, timezone
+
+import pytest
+
+from tokwallet import Refused, Spent, Wallet, callable_source
+
+PROMPT_MARK = "PROMPT-MARK-7f3a"  # must never reach the record or an error
+
+
+def at(day=18, hour=10):
+    return lambda: datetime(2026, 12, day, hour, tzinfo=timezone.utc)
+
+
+def kinds(calls=None, cost=0.01, fail=None):
+    def make(sid, **kw):
+        def fn(request):
+            if calls is not None:
+                calls.append(request)
+            if fail:
+                raise fail
+            return Spent(
+                text=f"answer to {len(request.prompt)} chars",
+                source=sid,
+                model=request.model,
+                input_tokens=10,
+                output_tokens=3,
+                cost=cost,
+                unit=kw.get("unit", "usd"),
+            )
+
+        return callable_source(
+            sid,
+            fn,
+            models=kw.get("models", ("small", "large")),
+            unit=kw.get("unit", "usd"),
+            purposes=kw.get("purposes", ("personal", "work", "client")),
+            pages=kw.get("pages", True),
+            kind=kw.get("kind", "key"),
+        )
+
+    return {"stub": make}
+
+
+def config(**grant):
+    g = {"sources": ["a"], "caps": [{"calls": 3, "per": "day"}], **grant}
+    return {
+        "sources": {"a": {"kind": "stub"}, "b": {"kind": "stub", "models": ["other"]}},
+        "grants": {"digest": g},
+    }
+
+
+def test_spend_answers_and_records_without_the_prompt():
+    ledger = {}
+    w = Wallet(config(), kinds=kinds(), ledger=ledger, now=at())
+    spent = w.spend("digest", f"Summarise {PROMPT_MARK}")
+    assert spent.text.startswith("answer") and spent.source == "a" and spent.model == "small"
+    (entry,) = ledger.values()
+    assert entry["status"] == "done" and entry["principal"] == "digest" and entry["model"] == "small"
+    assert entry["input_tokens"] == 10 and entry["cost_usd"] == pytest.approx(0.01)
+    assert PROMPT_MARK not in json.dumps(ledger) and "answer" not in json.dumps(ledger)
+
+
+def test_a_calls_cap_refuses_with_rate_limit_and_resets_next_period():
+    ledger = {}
+    w = Wallet(config(), kinds=kinds(), ledger=ledger, now=at())
+    for _ in range(3):
+        w.spend("digest", "x")
+    with pytest.raises(Refused) as e:
+        w.spend("digest", "x")
+    assert e.value.code == "rate_limit" and len(ledger) == 3
+    tomorrow = Wallet(config(), kinds=kinds(), ledger=ledger, now=at(day=19))
+    assert tomorrow.spend("digest", "x").text
+
+
+def test_a_usd_cap_refuses_with_no_credit():
+    w = Wallet(config(caps=[{"usd": 0.025, "per": "month"}]), kinds=kinds(cost=0.01), ledger={}, now=at())
+    w.spend("digest", "x"), w.spend("digest", "x"), w.spend("digest", "x")
+    with pytest.raises(Refused) as e:
+        w.spend("digest", "x")
+    assert e.value.code == "no_credit"
+
+
+def test_status_reports_each_cap():
+    w = Wallet(
+        config(caps=[{"calls": 3, "per": "day"}, {"usd": 1, "per": "month"}]),
+        kinds=kinds(),
+        ledger={},
+        now=at(),
+    )
+    w.spend("digest", "x")
+    caps = w.status("digest")["digest"]["caps"]
+    assert caps[0] == {
+        "per": "day",
+        "unit": "calls",
+        "used": 1,
+        "limit": 3,
+        "resets_at": "2026-12-19T00:00:00+00:00",
+    }
+    assert caps[1]["unit"] == "usd" and caps[1]["used"] == pytest.approx(0.01)
+    assert caps[1]["resets_at"] == "2027-01-01T00:00:00+00:00"
+
+
+@pytest.mark.parametrize(
+    "who,kw,code",
+    [
+        ("nobody", {}, "no_source"),
+        ("digest", {"source": "b"}, "no_source"),  # a source the grant does not name
+        ("digest", {"model": "huge"}, "model"),  # a model neither grant nor source allows
+    ],
+)
+def test_refusals_before_anything_is_spent(who, kw, code):
+    calls, ledger = [], {}
+    w = Wallet(config(), kinds=kinds(calls), ledger=ledger, now=at())
+    with pytest.raises(Refused) as e:
+        w.spend(who, "x", **kw)
+    assert e.value.code == code and not calls and not ledger
+
+
+def test_grant_order_and_models_list():
+    calls = []
+    w = Wallet(config(sources=["b", "a"], models=["large"]), kinds=kinds(calls), ledger={}, now=at())
+    assert w.spend("digest", "x").source == "b" and calls[-1].model == "large"
+
+
+def test_a_source_that_fails_is_recorded_and_its_words_are_not_passed_on():
+    ledger = {}
+    w = Wallet(
+        config(), kinds=kinds(fail=RuntimeError(f"server said {PROMPT_MARK}")), ledger=ledger, now=at()
+    )
+    with pytest.raises(Refused) as e:
+        w.spend("digest", "x")
+    assert e.value.code == "failed" and PROMPT_MARK not in str(e.value) and PROMPT_MARK not in e.value.detail
+    (entry,) = ledger.values()
+    assert entry["status"] == "error"
+
+
+def test_purpose_a_source_does_not_serve_is_refused():
+    cfg = config(purpose="client")
+    cfg["sources"]["a"]["purposes"] = ["personal", "work"]
+    with pytest.raises(Refused) as e:
+        Wallet(cfg, kinds=kinds(), ledger={}, now=at()).spend("digest", "x")
+    assert e.value.code == "no_source"
+
+
+def test_pages_only_from_their_origin_and_only_on_sources_that_allow_pages():
+    cfg = config(origins=["https://recipes.example.org"])
+    w = Wallet(cfg, kinds=kinds(), ledger={}, now=at())
+    assert w.consumer_for_origin("https://recipes.example.org") == "digest"
+    assert w.spend("digest", "x", origin="https://recipes.example.org").text
+    with pytest.raises(Refused):
+        w.spend("digest", "x", origin="https://evil.example.net")
+    cfg["sources"]["a"]["pages"] = False
+    with pytest.raises(Refused) as e:
+        Wallet(cfg, kinds=kinds(), ledger={}, now=at()).spend(
+            "digest", "x", origin="https://recipes.example.org"
+        )
+    assert e.value.code == "no_source"
+
+
+@pytest.mark.parametrize(
+    "grant,words",
+    [
+        ({"caps": []}, "no cap"),
+        ({"sources": ["ghost"]}, "does not define"),
+        ({"origins": ["https://a.example.org/path"]}, "no path"),
+        ({"purpose": "fun"}, "purpose"),
+        ({"spend_all": True}, "unknown fields"),
+    ],
+)
+def test_the_file_is_checked_when_read(grant, words):
+    with pytest.raises(ValueError, match=words):
+        Wallet(config(**grant), kinds=kinds(), ledger={}, now=at())
+
+
+def test_an_origin_granted_twice_is_refused():
+    cfg = config(origins=["https://a.example.org"])
+    cfg["grants"]["other"] = {
+        "sources": ["a"],
+        "caps": [{"calls": 1, "per": "day"}],
+        "origins": ["https://a.example.org"],
+    }
+    with pytest.raises(ValueError, match="both"):
+        Wallet(cfg, kinds=kinds(), ledger={}, now=at())
+
+
+def test_editing_the_file_is_the_kill_switch(tmp_path):
+    path = tmp_path / "wallet.json"
+    path.write_text(json.dumps(config()))
+    w = Wallet(path, kinds=kinds(), ledger={}, now=at())
+    assert w.spend("digest", "x").text
+    cfg = config(off=True)
+    path.write_text(json.dumps(cfg) + "\n")  # a different size: seen even within one mtime tick
+    with pytest.raises(Refused) as e:
+        w.spend("digest", "x")
+    assert e.value.code == "no_source"
+
+
+def test_completer_has_the_complete_contract_and_counts():
+    w = Wallet(config(), kinds=kinds(), ledger={}, now=at())
+    complete = w.completer("digest", model="large")
+    assert complete(system="be brief", user="hello").startswith("answer")
+    assert complete.usage["calls"] == 1 and complete.usage["output_tokens"] == 3
+    assert "consumer=digest" in complete.settings and complete.model == "large"
+
+
+def test_the_default_ledger_and_its_lock_live_under_the_data_folder(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    w = Wallet(config(), kinds=kinds(), now=at())
+    w.spend("digest", "x")
+    assert (tmp_path / ".local/share/tokwallet/ledger.lock").exists()
+    assert list((tmp_path / ".local/share/tokwallet/ledger/digest/2026-12").iterdir())

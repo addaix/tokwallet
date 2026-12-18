@@ -1,0 +1,108 @@
+"""The Claude plan source, with a stand-in for ``claude``: no process is started."""
+
+import json
+from types import SimpleNamespace
+
+import pytest
+
+from tokwallet import Refused, Request, Wallet, claude_login, claude_plan
+
+PLAN = {"loggedIn": True, "authMethod": "claude.ai", "subscriptionType": "max"}
+
+
+class FakeClaude:
+    def __init__(self, status=PLAN, result="the answer", is_error=False, said=None):
+        self.status, self.result, self.is_error, self.said = status, result, is_error, said
+        self.calls = []
+
+    def __call__(self, argv, **kw):
+        self.calls.append((argv, kw))
+        if argv[1:3] == ["auth", "status"]:
+            return SimpleNamespace(stdout=json.dumps(self.status), stderr="", returncode=0)
+        if self.said is not None:
+            return SimpleNamespace(stdout="", stderr=self.said, returncode=1)
+        out = {
+            "result": self.result,
+            "is_error": self.is_error,
+            "terminal_reason": "completed",
+            "usage": {"input_tokens": 40, "output_tokens": 5},
+            "total_cost_usd": 0.002,
+        }
+        return SimpleNamespace(stdout=json.dumps(out), stderr="", returncode=0)
+
+
+def test_a_call_runs_claude_bare_of_tools_on_the_plan_never_a_key(monkeypatch):
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-invented-SECRET")
+    fake = FakeClaude()
+    src = claude_plan(run=fake, effort="low", pace_s=0)
+    spent = src.call(Request("hello", system="be brief", model="sonnet"))
+    assert spent.text == "the answer" and spent.unit == "none" and spent.cost == pytest.approx(0.002)
+    assert spent.input_tokens == 40 and spent.output_tokens == 5 and spent.model == "sonnet"
+    argv, kw = fake.calls[-1]
+    assert argv[:2] == ["claude", "-p"] and argv[argv.index("--tools") + 1] == ""
+    assert argv[argv.index("--model") + 1] == "sonnet" and "--effort" in argv and "be brief" in argv
+    assert "hello" not in argv and kw["input"] == "hello"  # the prompt goes on stdin
+    for _, k in fake.calls:
+        assert "ANTHROPIC_API_KEY" not in k["env"]
+
+
+def test_a_login_that_would_bill_a_key_is_refused():
+    with pytest.raises(Refused) as e:
+        claude_login(run=FakeClaude(status={"loggedIn": True, "authMethod": "api_key"}), env={})
+    assert e.value.code == "no_source"
+
+
+def test_a_routing_variable_refuses_the_plan():
+    with pytest.raises(Refused) as e:
+        claude_login(run=FakeClaude(), env={"ANTHROPIC_BASE_URL": "https://proxy.example.net"})
+    assert e.value.code == "no_source" and "ANTHROPIC_BASE_URL" in e.value.detail
+
+
+@pytest.mark.parametrize(
+    "said,code",
+    [
+        ("Claude usage limit reached. Your limit resets at 5pm", "rate_limit"),
+        ("Please run /login", "no_source"),
+        ("something odd", "failed"),
+    ],
+)
+def test_the_plan_s_own_stops_become_codes(said, code):
+    src = claude_plan(run=FakeClaude(said=said), pace_s=0)
+    with pytest.raises(Refused) as e:
+        src.call(Request("x"))
+    assert e.value.code == code and said not in str(e.value)
+
+
+def test_calls_are_paced_within_a_process():
+    clock, slept = [100.0], []
+    src = claude_plan(run=FakeClaude(), pace_s=5, clock=lambda: clock[0], sleep=slept.append)
+    src.call(Request("one"))
+    clock[0] += 1
+    src.call(Request("two"))
+    assert slept == [pytest.approx(4.0)]
+
+
+def test_the_plan_defaults_keep_it_off_client_work_and_pages():
+    cfg = {
+        "sources": {"plan": {"kind": "claude-plan", "pace_s": 0}},
+        "grants": {
+            "job": {"sources": ["plan"], "purpose": "client", "caps": [{"calls": 5, "per": "day"}]},
+            "page": {
+                "sources": ["plan"],
+                "origins": ["https://a.example.org"],
+                "caps": [{"calls": 5, "per": "day"}],
+            },
+        },
+    }
+    fake = FakeClaude()
+    kinds = {"claude-plan": lambda sid, **kw: claude_plan(sid, run=fake, **kw)}
+    w = Wallet(cfg, kinds=kinds, ledger={})
+    for consumer, origin in (("job", None), ("page", "https://a.example.org")):
+        with pytest.raises(Refused) as e:
+            w.spend(consumer, "x", origin=origin)
+        assert e.value.code == "no_source"
+    assert not fake.calls  # refused before claude was even asked
+    cfg["sources"]["plan"].update(purposes=["personal", "work", "client"], pages=True)
+    w = Wallet(cfg, kinds=kinds, ledger={})
+    assert w.spend("job", "x").text == "the answer"
+    assert w.spend("page", "x", origin="https://a.example.org").text == "the answer"

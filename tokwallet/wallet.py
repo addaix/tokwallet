@@ -1,0 +1,345 @@
+"""The wallet: one call through a granted source, capped before and recorded after.
+
+:class:`Wallet` joins the four parts: the owner's grants (:mod:`tokwallet.grants`), the
+sources (:mod:`tokwallet.sources`), the gate and the spend record, both from
+``enlace_metering`` (``call_count_cap`` and ``credit_cap`` over a ``UsageLedger``)::
+
+    >>> from tokwallet import Wallet, callable_source
+    >>> config = {"sources": {"echo": {"kind": "echo"}},
+    ...           "grants": {"demo": {"sources": ["echo"], "caps": [{"calls": 2, "per": "day"}]}}}
+    >>> kinds = {"echo": lambda sid: callable_source(sid, lambda r: r.prompt[::-1], unit="none")}
+    >>> wallet = Wallet(config, kinds=kinds, ledger={})
+    >>> wallet.spend("demo", "olleh").text
+    'hello'
+    >>> wallet.spend("demo", "olleh").text
+    'hello'
+    >>> wallet.spend("demo", "olleh")
+    Traceback (most recent call last):
+    ...
+    tokwallet.sources.Refused: A cap or the plan's own limit is reached; it resets later.
+
+Each call is counted before it runs (write-ahead, under a lock), so a call that crashes
+still counts, and two processes cannot both take the last call of a cap. The record holds
+who, which source and model, the tokens, the cost and the outcome: never the prompt or
+the answer.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import os
+import secrets
+import threading
+from collections import Counter
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any, Callable, Iterator, Mapping, MutableMapping, Optional, Union
+
+from enlace_metering import GateRequest, UsageLedger, call_count_cap, credit_cap
+
+from tokwallet.grants import Cap, Grant, grants_from, load_config, sources_from
+from tokwallet.sources import SOURCE_KINDS, Refused, Request, Source, Spent
+
+DFLT_LEDGER_DIR = "~/.local/share/tokwallet/ledger"
+
+
+def _period_bounds(now: datetime, per: str) -> tuple[datetime, datetime]:
+    """The calendar ``per`` (UTC) holding ``now``: its start and the next one's."""
+    start = now.replace(minute=0, second=0, microsecond=0)
+    if per == "hour":
+        return start, start + timedelta(hours=1)
+    day = start.replace(hour=0)
+    if per == "day":
+        return day, day + timedelta(days=1)
+    if per == "week":
+        monday = day - timedelta(days=day.weekday())
+        return monday, monday + timedelta(days=7)
+    first = day.replace(day=1)
+    return first, (first + timedelta(days=32)).replace(day=1)
+
+
+def _default_ledger() -> MutableMapping:
+    from dol import JsonFiles, mk_dirs_if_missing
+
+    root = Path(os.path.expanduser(DFLT_LEDGER_DIR))
+    root.mkdir(parents=True, exist_ok=True)
+    return mk_dirs_if_missing(JsonFiles(str(root)))
+
+
+@contextlib.contextmanager
+def _file_lock(path: Optional[Path]) -> Iterator[None]:
+    """An exclusive lock between processes on ``path`` (none when ``path`` is None)."""
+    if path is None:
+        yield
+        return
+    import fcntl
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "a") as fh:
+        fcntl.flock(fh, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(fh, fcntl.LOCK_UN)
+
+
+class Wallet:
+    """Spend the owner's capacity, per consumer, as the owner's grants allow.
+
+    ``config``: the wallet file's content, or its path (default: the owner's file, read
+    again whenever it changes, so editing it is the kill switch). ``kinds``: the source
+    constructors a file may name. ``sources``: sources built in code, added to (and
+    overriding) the file's. ``ledger``: the spend record, any ``MutableMapping`` (default:
+    JSON files under :data:`DFLT_LEDGER_DIR`) or a ``UsageLedger``. ``lock_path``: a file
+    locked while a call is gated and counted, so processes sharing a ledger cannot overrun
+    a cap (default: beside the default ledger; none for a ledger passed in). ``now``: the clock.
+    """
+
+    def __init__(
+        self,
+        config: Union[None, str, os.PathLike, Mapping] = None,
+        *,
+        kinds: Mapping[str, Callable[..., Source]] = SOURCE_KINDS,
+        sources: Optional[Mapping[str, Source]] = None,
+        ledger: Union[None, MutableMapping, UsageLedger] = None,
+        lock_path: Union[None, str, os.PathLike] = None,
+        now: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
+    ):
+        self._config_arg, self._kinds, self._extra = config, kinds, dict(sources or {})
+        if ledger is None:  # the default record on disk is shared by processes: lock it
+            ledger = _default_ledger()
+            lock_path = lock_path or Path(os.path.expanduser(DFLT_LEDGER_DIR)).parent / "ledger.lock"
+        self.ledger = ledger if isinstance(ledger, UsageLedger) else UsageLedger(ledger)
+        self._lock_path = Path(os.path.expanduser(str(lock_path))) if lock_path else None
+        self._thread_lock = threading.Lock()
+        self.now = now
+        self._stamp: Any = object()
+        self._load()
+
+    # ------------------------------------------------------------------ the owner's file
+    def _stamp_now(self) -> Any:
+        if isinstance(self._config_arg, Mapping):
+            return None
+        from tokwallet.grants import CONFIG_ENV, DFLT_CONFIG
+
+        path = Path(os.path.expanduser(str(self._config_arg or os.environ.get(CONFIG_ENV) or DFLT_CONFIG)))
+        try:
+            st = path.stat()
+            return (str(path), st.st_mtime_ns, st.st_size)
+        except OSError:
+            return (str(path), None, None)
+
+    def _load(self) -> None:
+        stamp = self._stamp_now()
+        if stamp == self._stamp:
+            return
+        config = load_config(self._config_arg)
+        sources = sources_from(config, kinds=self._kinds)
+        sources.update(self._extra)
+        self.sources: dict[str, Source] = sources
+        self.grants: dict[str, Grant] = grants_from(config, source_ids=sources)
+        self._stamp = stamp
+
+    def grant(self, consumer: str) -> Grant:
+        """The consumer's grant; :class:`Refused` (``no_source``) when it has none or it is off."""
+        self._load()
+        g = self.grants.get(consumer)
+        if g is None or g.off:
+            raise Refused("no_source", f"no grant for consumer {consumer!r}")
+        return g
+
+    def consumer_for_origin(self, origin: Optional[str]) -> str:
+        """The consumer whose grant lists the page ``origin``; :class:`Refused` otherwise."""
+        self._load()
+        for g in self.grants.values():
+            if origin and origin in g.origins and not g.off:
+                return g.consumer
+        raise Refused("no_source", f"no grant lists the origin {origin!r}")
+
+    # ------------------------------------------------------------------ choosing
+    def _usable(self, grant: Grant, *, page: bool) -> Iterator[Source]:
+        for sid in grant.sources:
+            src = self.sources.get(sid)
+            if src is None:  # switched off in the file
+                continue
+            if grant.purpose not in src.purposes or (page and not src.pages):
+                continue
+            yield src
+
+    def _pick(self, grant: Grant, source: Optional[str], *, page: bool) -> Source:
+        usable = list(self._usable(grant, page=page))
+        if source is not None:
+            usable = [s for s in usable if s.id == source]
+            if not usable:
+                raise Refused(
+                    "no_source",
+                    f"{grant.consumer!r} may not use source {source!r} "
+                    f"for {grant.purpose!r}{' from a page' if page else ''}",
+                )
+        last: Optional[Refused] = None
+        for src in usable:
+            try:
+                if src.check:
+                    src.check()
+                return src
+            except Refused as e:
+                last = e
+        if last is not None:
+            raise last
+        raise Refused(
+            "no_source",
+            f"none of {grant.consumer!r}'s sources serves {grant.purpose!r}{' pages' if page else ''}",
+        )
+
+    @staticmethod
+    def _model(grant: Grant, src: Source, model: Optional[str]) -> Optional[str]:
+        allowed = grant.models or src.models
+        if model is None:
+            return allowed[0] if allowed else None
+        if allowed and model not in allowed:
+            raise Refused("model", f"model {model!r} is not among {list(allowed)}")
+        return model
+
+    # ------------------------------------------------------------------ caps
+    def _cap_state(self, consumer: str, cap: Cap, now: datetime) -> dict:
+        start, resets = _period_bounds(now, cap.per)
+        if cap.calls is not None:
+            used: float = self.ledger.count_since(consumer, start)
+            limit: float = cap.calls
+        else:
+            used, limit = self.ledger.spend_since(consumer, start), float(cap.usd)
+        return {
+            "per": cap.per,
+            "unit": "calls" if cap.calls is not None else "usd",
+            "used": used,
+            "limit": limit,
+            "resets_at": resets.isoformat(),
+        }
+
+    def _gate(self, consumer: str, grant: Grant, now: datetime) -> None:
+        for cap in grant.caps:
+            if cap.calls is not None:
+                policy, code = call_count_cap(cap.calls, period=cap.per), "rate_limit"
+            else:
+                policy, code = credit_cap(float(cap.usd), period=cap.per), "no_credit"
+            decision = policy(GateRequest(principal=consumer, ledger=self.ledger, now=now))
+            if not decision.allow:
+                raise Refused(code, decision.reason)
+
+    # ------------------------------------------------------------------ spending
+    def spend(
+        self,
+        consumer: str,
+        prompt: str,
+        *,
+        system: Optional[str] = None,
+        model: Optional[str] = None,
+        source: Optional[str] = None,
+        max_tokens: Optional[int] = None,
+        origin: Optional[str] = None,
+    ) -> Spent:
+        """One call for ``consumer``: :class:`Spent`, or :class:`Refused` with byok's code.
+
+        ``source``: one of the grant's sources (default: the first usable, in the grant's
+        order). ``model``: one the grant (or else the source) allows (default: its first).
+        ``origin``: the web page asking, when it is one; a page's grant must list it, and a
+        source must allow pages.
+        """
+        grant = self.grant(consumer)
+        page = origin is not None
+        if page and origin not in grant.origins:
+            raise Refused("no_source", f"{consumer!r} is not granted to the origin {origin!r}")
+        src = self._pick(grant, source, page=page)
+        chosen = self._model(grant, src, model)
+        now = self.now()
+        entry = {
+            "principal": consumer,
+            "month": now.strftime("%Y-%m"),
+            "id": f"{now.strftime('%Y%m%dT%H%M%S')}-{secrets.token_hex(4)}",
+            "ts": now.isoformat(),
+            "source": src.id,
+            "kind": src.kind,
+            "unit": src.unit,
+            "model": chosen,
+            "purpose": grant.purpose,
+            "origin": origin,
+            "status": "started",
+            "cost_usd": 0.0,
+        }
+        with self._thread_lock, _file_lock(self._lock_path):
+            self._gate(consumer, grant, now)
+            self.ledger.record(entry)
+        try:
+            spent = src.call(Request(prompt=prompt, system=system, model=chosen, max_tokens=max_tokens))
+        except Refused as e:
+            self.ledger.record({**entry, "status": "refused", "code": e.code})
+            raise
+        except Exception as e:  # a source's own words are never passed on
+            self.ledger.record({**entry, "status": "error", "code": "failed"})
+            raise Refused("failed", type(e).__name__) from None
+        cost = float(spent.cost) if spent.cost is not None else 0.0
+        self.ledger.record(
+            {
+                **entry,
+                "status": "done",
+                "model": spent.model or chosen,
+                "input_tokens": spent.input_tokens,
+                "output_tokens": spent.output_tokens,
+                "cost": spent.cost,
+                # what usd caps count: dollars, or a plan's list-price figure
+                "cost_usd": cost if src.unit in ("usd", "none") else 0.0,
+            }
+        )
+        return spent
+
+    def completer(
+        self, consumer: str, *, model: Optional[str] = None, source: Optional[str] = None
+    ) -> Callable[..., str]:
+        """A ``complete(*, system, user, max_tokens=None) -> str`` that spends through this
+        wallet as ``consumer``, raising :class:`Refused`. It carries ``model``,
+        ``settings`` (a line for a run's record) and ``usage`` (a ``Counter`` of tokens,
+        list-price dollars and calls)."""
+        usage: Counter = Counter()
+
+        def complete(*, system: Optional[str] = None, user: str, max_tokens: Optional[int] = None) -> str:
+            spent = self.spend(
+                consumer, user, system=system, model=model, source=source, max_tokens=max_tokens
+            )
+            usage["calls"] += 1
+            usage["input_tokens"] += spent.input_tokens
+            usage["output_tokens"] += spent.output_tokens
+            usage["cost"] += spent.cost or 0.0
+            complete.sources[spent.source] += 1
+            return spent.text
+
+        complete.model = model
+        complete.settings = (
+            f"tokwallet consumer={consumer} source={source or 'grant order'} model={model or 'default'}"
+        )
+        complete.usage = usage
+        complete.sources = Counter()
+        return complete
+
+    # ------------------------------------------------------------------ reading
+    def status(self, consumer: Optional[str] = None) -> dict:
+        """JSON-ready: per grant (or the one named), its sources, purpose, origins, and
+        each cap's use in its current period."""
+        self._load()
+        now = self.now()
+        names = [consumer] if consumer else sorted(self.grants)
+        out = {}
+        for name in names:
+            g = self.grant(name) if consumer else self.grants[name]
+            out[name] = {
+                "sources": list(g.sources),
+                "purpose": g.purpose,
+                "models": list(g.models),
+                "origins": list(g.origins),
+                "off": g.off,
+                "why": g.why,
+                "caps": [self._cap_state(name, c, now) for c in g.caps],
+            }
+        return out
+
+
+__all__ = ["Wallet", "DFLT_LEDGER_DIR"]
