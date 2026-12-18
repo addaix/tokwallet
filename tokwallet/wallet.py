@@ -216,13 +216,15 @@ class Wallet:
             "resets_at": resets.isoformat(),
         }
 
-    def _gate(self, consumer: str, grant: Grant, now: datetime) -> None:
+    def _gate(self, consumer: str, grant: Grant, now: datetime, *, proposed: Optional[float] = None) -> None:
         for cap in grant.caps:
             if cap.calls is not None:
                 policy, code = call_count_cap(cap.calls, period=cap.per), "rate_limit"
             else:
                 policy, code = credit_cap(float(cap.usd), period=cap.per), "no_credit"
-            decision = policy(GateRequest(principal=consumer, ledger=self.ledger, now=now))
+            decision = policy(
+                GateRequest(principal=consumer, ledger=self.ledger, now=now, proposed_cost_usd=proposed)
+            )
             if not decision.allow:
                 raise Refused(code, decision.reason)
 
@@ -244,6 +246,11 @@ class Wallet:
         order). ``model``: one the grant (or else the source) allows (default: its first).
         ``origin``: the web page asking, when it is one; a page's grant must list it, and a
         source must allow pages.
+
+        A source that can price a call before sending it (:attr:`Source.estimate`, in
+        dollars) has its worst case checked against the dollar caps and held on the record
+        while the call runs, so concurrent calls cannot together cross a cap; the record
+        then gets the call's real cost.
         """
         grant = self.grant(consumer)
         page = origin is not None
@@ -251,6 +258,8 @@ class Wallet:
             raise Refused("no_source", f"{consumer!r} is not granted to the origin {origin!r}")
         src = self._pick(grant, source, page=page)
         chosen = self._model(grant, src, model)
+        request = Request(prompt=prompt, system=system, model=chosen, max_tokens=max_tokens)
+        held = float(src.estimate(request)) if src.estimate and src.unit == "usd" else None
         now = self.now()
         entry = {
             "principal": consumer,
@@ -264,33 +273,38 @@ class Wallet:
             "purpose": grant.purpose,
             "origin": origin,
             "status": "started",
-            "cost_usd": 0.0,
+            "cost_usd": held or 0.0,  # the worst case, held until the call ends
         }
         with self._thread_lock, _file_lock(self._lock_path):
-            self._gate(consumer, grant, now)
+            self._gate(consumer, grant, now, proposed=held)
             self.ledger.record(entry)
         try:
-            spent = src.call(Request(prompt=prompt, system=system, model=chosen, max_tokens=max_tokens))
+            spent = src.call(request)
         except Refused as e:
-            self.ledger.record({**entry, "status": "refused", "code": e.code})
+            billed = {"cost_usd": 0.0}
+            if e.spent is not None:  # refused, but billed (a model's refusal)
+                billed = self._spent_fields(src, e.spent, chosen)
+            elif e.maybe_billed:  # may have been billed: keep the worst case
+                billed = {"cost_usd": held or 0.0, "cost_unknown": True}
+            self.ledger.record({**entry, **billed, "status": "refused", "code": e.code})
             raise
         except Exception as e:  # a source's own words are never passed on
             self.ledger.record({**entry, "status": "error", "code": "failed"})
             raise Refused("failed", type(e).__name__) from None
-        cost = float(spent.cost) if spent.cost is not None else 0.0
-        self.ledger.record(
-            {
-                **entry,
-                "status": "done",
-                "model": spent.model or chosen,
-                "input_tokens": spent.input_tokens,
-                "output_tokens": spent.output_tokens,
-                "cost": spent.cost,
-                # what usd caps count: dollars, or a plan's list-price figure
-                "cost_usd": cost if src.unit in ("usd", "none") else 0.0,
-            }
-        )
+        self.ledger.record({**entry, **self._spent_fields(src, spent, chosen), "status": "done"})
         return spent
+
+    @staticmethod
+    def _spent_fields(src: Source, spent: Spent, chosen: Optional[str]) -> dict:
+        cost = float(spent.cost) if spent.cost is not None else 0.0
+        return {
+            "model": spent.model or chosen,
+            "input_tokens": spent.input_tokens,
+            "output_tokens": spent.output_tokens,
+            "cost": spent.cost,
+            # what usd caps count: dollars, or a plan's list-price figure
+            "cost_usd": cost if src.unit in ("usd", "none") else 0.0,
+        }
 
     def completer(
         self, consumer: str, *, model: Optional[str] = None, source: Optional[str] = None

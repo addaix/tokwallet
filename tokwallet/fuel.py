@@ -35,7 +35,15 @@ DFLT_PORT = 8791
 DFLT_PREFIX = "/fuel"
 
 #: The HTTP status for each refusal code, before a stream starts.
-STATUS_OF = {"no_source": 403, "rate_limit": 429, "no_credit": 402, "model": 400, "busy": 503, "failed": 502}
+STATUS_OF = {
+    "no_source": 403,
+    "rate_limit": 429,
+    "no_credit": 402,
+    "model": 400,
+    "busy": 503,
+    "failed": 502,
+    "declined": 422,
+}
 
 
 def _refusal(e: Refused) -> tuple[int, dict]:
