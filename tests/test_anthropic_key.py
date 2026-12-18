@@ -271,9 +271,12 @@ def test_an_error_after_the_request_left_keeps_the_worst_case(key_file, raises):
     assert entry["cost_unknown"] is True and entry["cost_usd"] > 0
 
 
-def test_an_answer_without_usage_keeps_the_worst_case(key_file):
+@pytest.mark.parametrize(
+    "usage", [None, {"input_tokens": None, "output_tokens": 3}, {"input_tokens": 5, "output_tokens": True}]
+)
+def test_an_answer_without_usage_keeps_the_worst_case(key_file, usage):
     ledger = {}
-    answer = {"content": [{"type": "text", "text": "hi"}], "stop_reason": "end_turn"}
+    answer = {"content": [{"type": "text", "text": "hi"}], "stop_reason": "end_turn", "usage": usage}
     wallet = _wallet(key_file, FakePost(answer=answer), ledger, [{"per": "day", "usd": 1}])
     with pytest.raises(Refused) as e:
         wallet.spend("rewrite", "x")

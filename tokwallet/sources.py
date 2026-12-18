@@ -513,8 +513,9 @@ def anthropic_key(
     may have been billed but cannot be read keeps that worst case on the record.
 
     Defaults follow a reading of the provider's terms on 2026-12-18, not legal advice: API
-    keys are governed by Anthropic's Commercial Terms, not the consumer terms
-    (https://www.anthropic.com/legal/consumer-terms/US), so a key may serve work billed to a
+    keys are governed by Anthropic's Commercial Terms
+    (https://www.anthropic.com/legal/commercial-terms, A.1: "to power products and services
+    Customer makes available to its own customers"), so a key may serve work billed to a
     client (``purposes`` all three) and a page the owner grants (``pages``). Sending a
     client's data through a key remains the owner's decision under the client's agreement
     and Anthropic's data processing terms.
@@ -584,7 +585,13 @@ def anthropic_key(
         except ValueError:
             answer = None
         usage = answer.get("usage") if isinstance(answer, dict) else None
-        if not isinstance(usage, dict) or "input_tokens" not in usage or "output_tokens" not in usage:
+
+        def count(v) -> bool:
+            return isinstance(v, int) and not isinstance(v, bool) and v >= 0
+
+        if not isinstance(usage, dict) or not all(
+            count(usage.get(k)) for k in ("input_tokens", "output_tokens")
+        ):
             return ("refused", "failed", "the answer did not say what it used", True)
         return ("ok", answer)
 
