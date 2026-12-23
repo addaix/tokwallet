@@ -31,6 +31,7 @@ import re
 import socket
 import stat
 import subprocess
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -200,7 +201,6 @@ ROUTE_VARS = (
     "CLAUDE_CODE_USE_BEDROCK",
     "CLAUDE_CODE_USE_VERTEX",
 )
-_KEY_VARS = ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN")
 _LIMIT_WORDS = re.compile(r"usage limit|rate limit|limit reached|resets at|overloaded", re.IGNORECASE)
 _LOGIN_WORDS = re.compile(r"log ?in|/login|authenticat|not signed", re.IGNORECASE)
 CLAUDE_MODELS = ("haiku", "sonnet", "opus")
@@ -214,26 +214,25 @@ def claude_login(
 ) -> dict:
     """The login ``claude`` would use with no API key: ``{"method", "plan"}``.
 
-    Raises :class:`Refused` (``no_source``) unless it is a claude.ai login, or when a
-    variable would route calls elsewhere. Never returns or keeps the login itself.
+    The check is :func:`aix.claude_cli.claude_cli_login` (the ``claude`` extra). Raises
+    :class:`Refused` (``no_source``) unless it finds a login that bills the plan, so also
+    when ``claude`` is not installed or does not answer, when the extra is missing, and
+    when a variable would route calls elsewhere. Never returns or keeps the login itself.
     """
     base = dict(os.environ if env is None else env)
     routed = [v for v in ROUTE_VARS if base.get(v)]
     if routed:
         raise Refused("no_source", f"refusing the plan: {', '.join(routed)} is set")
-    child = {k: v for k, v in base.items() if k not in _KEY_VARS}
-    proc = (run or subprocess.run)(
-        [claude, "auth", "status", "--json"], capture_output=True, text=True, env=child, timeout=60
-    )
     try:
-        status = json.loads(proc.stdout or "{}")
-    except ValueError:
-        status = {}
-    if not status.get("loggedIn") or status.get("authMethod") != "claude.ai":
+        from aix.claude_cli import claude_cli_login
+    except ImportError:
         raise Refused(
-            "no_source", f"claude is not signed in to a claude.ai plan (method: {status.get('authMethod')!r})"
-        )
-    return {"method": "claude.ai", "plan": status.get("subscriptionType")}
+            "no_source", "the plan needs a recent aix: pip install -U 'tokwallet[claude]'"
+        ) from None
+    try:
+        return claude_cli_login(claude=claude, runner=run, env=base)
+    except (RuntimeError, OSError) as e:  # not signed in to a plan, or claude cannot be run
+        raise Refused("no_source", str(e)) from None
 
 
 def claude_plan(
@@ -270,6 +269,7 @@ def claude_plan(
     """
     checked = [float("-inf")]
     last = [float("-inf")]
+    one_at_a_time = threading.Lock()
 
     def check() -> None:
         if clock() - checked[0] < check_ttl_s:
@@ -278,6 +278,10 @@ def claude_plan(
         checked[0] = clock()
 
     def call(request: Request) -> Spent:
+        with one_at_a_time:  # a page server calls from several threads
+            return paced_call(request)
+
+    def paced_call(request: Request) -> Spent:
         from aix.claude_cli import claude_cli_complete, claude_cli_cost
 
         check()

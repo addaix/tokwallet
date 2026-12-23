@@ -30,6 +30,7 @@ import contextlib
 import os
 import secrets
 import threading
+import warnings
 from collections import Counter
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -94,7 +95,9 @@ class Wallet:
     locked while a call is gated and counted, so processes sharing a ledger cannot overrun
     a cap (default: beside the default ledger; none for a ledger passed in, so a ledger on
     disk that several processes share needs one). ``now``: the clock. A grant that lists a
-    source counted in dollars must have a ``usd`` cap: the file is refused otherwise.
+    source counted in dollars must have a ``usd`` cap: the file is refused otherwise. One
+    whose only caps are in dollars may not list a source counted in credits, which they
+    never count: a ``config`` mapping is refused, a file loads with a warning.
     """
 
     def __init__(
@@ -146,8 +149,29 @@ class Wallet:
                 raise ValueError(
                     f"grant {g.consumer!r}: source {paid[0]!r} spends dollars, so the grant needs a usd cap"
                 )
+            self._check_reachable(g, sources)
         self.grants: dict[str, Grant] = grants
         self._stamp = stamp
+
+    def _check_reachable(self, grant: Grant, sources: Mapping[str, Source]) -> None:
+        """Refuse a grant with a source that none of its caps can ever stop.
+
+        Credits are not dollars: such calls add nothing to a ``usd`` cap. A grant already
+        in the owner's file still loads, with a warning, so that a consumer in use does
+        not stop, nor the others with it.
+        """
+        if any(c.calls is not None for c in grant.caps):
+            return
+        uncapped = [s for s in grant.sources if s in sources and sources[s].unit == "credits"]
+        if not uncapped:
+            return
+        problem = (
+            f"grant {grant.consumer!r}: source {uncapped[0]!r} is counted in credits, which a usd "
+            'cap never counts, so nothing limits it; add a calls cap ({"calls": 100, "per": "day"})'
+        )
+        if isinstance(self._config_arg, Mapping):
+            raise ValueError(problem)
+        warnings.warn(problem, stacklevel=2)
 
     def grant(self, consumer: str) -> Grant:
         """The consumer's grant; :class:`Refused` (``no_source``) when it has none or it is off."""
@@ -304,7 +328,17 @@ class Wallet:
         if failure is not None:
             self.ledger.record({**entry, "status": "error", "code": "failed"})
             raise Refused("failed", failure)
-        self.ledger.record({**entry, **self._spent_fields(src, spent, chosen), "status": "done"})
+        fields = self._spent_fields(src, spent, chosen)
+        if spent.cost is None and src.unit == "usd":  # keep the worst case, if there is one
+            fields.update(cost_usd=held or 0.0, cost_unknown=True)
+            if not held:
+                warnings.warn(
+                    f"source {src.id!r} spends dollars but did not say what this call cost, so the "
+                    "usd caps do not count it: return a Spent with its cost, or give the source "
+                    "unit='none'",
+                    stacklevel=2,
+                )
+        self.ledger.record({**entry, **fields, "status": "done"})
         return spent
 
     @staticmethod

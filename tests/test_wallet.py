@@ -5,7 +5,7 @@ from datetime import datetime, timezone
 
 import pytest
 
-from tokwallet import Refused, Spent, Wallet, callable_source
+from tokwallet import Refused, Source, Spent, Wallet, callable_source
 
 PROMPT_MARK = "PROMPT-MARK-7f3a"  # must never reach the record or an error
 
@@ -229,3 +229,58 @@ def test_a_failing_source_leaves_no_chained_exception():
     with pytest.raises(Refused) as e:
         w.spend("digest", "x")
     assert e.value.__context__ is None and e.value.__cause__ is None
+
+
+# --- caps that nothing can reach ---------------------------------------------------
+
+
+def _credits(caps):
+    cfg = config(caps=caps)
+    kinds_ = {"stub": lambda sid, **kw: kinds()["stub"](sid, unit="credits", **kw)}
+    return cfg, {"kinds": kinds_, "ledger": {}, "now": at()}
+
+
+def test_a_usd_cap_alone_on_credits_is_refused():
+    cfg, kw = _credits([{"usd": 5, "per": "month"}])
+    with pytest.raises(ValueError, match="'a' is counted in credits.*calls cap"):
+        Wallet(cfg, **kw)
+
+
+def test_a_calls_cap_on_credits_is_enough():
+    cfg, kw = _credits([{"usd": 5, "per": "month"}, {"calls": 1, "per": "day"}])
+    w = Wallet(cfg, **kw)
+    w.spend("digest", "x")
+    with pytest.raises(Refused):
+        w.spend("digest", "x")
+
+
+def test_a_stored_grant_with_such_a_cap_still_loads_with_a_warning(tmp_path):
+    cfg, kw = _credits([{"usd": 5, "per": "month"}])
+    path = tmp_path / "wallet.json"
+    path.write_text(json.dumps(cfg))
+    with pytest.warns(UserWarning, match="counted in credits"):
+        w = Wallet(path, **kw)
+    assert w.spend("digest", "x").text
+
+
+def test_a_dollar_call_of_unknown_cost_says_so():
+    ledger = {}
+    plain = {"stub": lambda sid, **kw: callable_source(sid, lambda r: "text", models=("small",))}
+    w = Wallet(config(), kinds=plain, ledger=ledger, now=at())
+    with pytest.warns(UserWarning, match="usd caps do not count it"):
+        w.spend("digest", "x")
+    (entry,) = ledger.values()
+    assert entry["cost_unknown"] is True and entry["cost_usd"] == 0.0
+
+
+def test_a_dollar_call_of_unknown_cost_keeps_its_estimate():
+    ledger = {}
+    source = Source("a", lambda r: Spent(text="text"), estimate=lambda r: 0.4)
+    cfg = config(caps=[{"usd": 1, "per": "month"}])
+    w = Wallet(cfg, kinds=kinds(), sources={"a": source}, ledger=ledger, now=at())
+    w.spend("digest", "x")
+    w.spend("digest", "x")
+    assert [e["cost_usd"] for e in ledger.values()] == [0.4, 0.4]
+    with pytest.raises(Refused) as e:
+        w.spend("digest", "x")
+    assert e.value.code == "no_credit"
