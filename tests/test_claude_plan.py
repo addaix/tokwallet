@@ -9,7 +9,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from tokwallet import Refused, Request, Wallet, callable_source, claude_login, claude_plan
+from tokwallet import Refused, Request, Wallet, claude_login, claude_plan
+from tokwallet.sources import callable_source
 
 PLAN = {"loggedIn": True, "authMethod": "claude.ai", "subscriptionType": "max"}
 

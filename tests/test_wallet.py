@@ -6,7 +6,8 @@ from datetime import datetime, timezone
 
 import pytest
 
-from tokwallet import Refused, Source, Spent, Wallet, callable_source
+from tokwallet import Refused, Spent, Wallet, callable_source
+from tokwallet.sources import Source
 
 PROMPT_MARK = "PROMPT-MARK-7f3a"  # must never reach the record or an error
 
