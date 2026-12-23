@@ -31,9 +31,11 @@ import re
 import socket
 import stat
 import subprocess
+import threading
 import time
 import urllib.error
 import urllib.request
+from collections import defaultdict
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Mapping, Optional, Sequence, Union
@@ -200,9 +202,11 @@ ROUTE_VARS = (
     "CLAUDE_CODE_USE_BEDROCK",
     "CLAUDE_CODE_USE_VERTEX",
 )
-_KEY_VARS = ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN")
 _LIMIT_WORDS = re.compile(r"usage limit|rate limit|limit reached|resets at|overloaded", re.IGNORECASE)
 _LOGIN_WORDS = re.compile(r"log ?in|/login|authenticat|not signed", re.IGNORECASE)
+_LOGIN_GONE = "the plan's login is gone"
+#: One call at a time per ``claude`` command, whatever the number of sources made from it.
+_PLAN_LOCKS: "defaultdict[str, threading.Lock]" = defaultdict(threading.Lock)
 CLAUDE_MODELS = ("haiku", "sonnet", "opus")
 
 
@@ -214,26 +218,25 @@ def claude_login(
 ) -> dict:
     """The login ``claude`` would use with no API key: ``{"method", "plan"}``.
 
-    Raises :class:`Refused` (``no_source``) unless it is a claude.ai login, or when a
-    variable would route calls elsewhere. Never returns or keeps the login itself.
+    The check is :func:`aix.claude_cli.claude_cli_login` (the ``claude`` extra). Raises
+    :class:`Refused` (``no_source``) unless it finds a login that bills the plan, so also
+    when ``claude`` is not installed or does not answer, when the extra is missing, and
+    when a variable would route calls elsewhere. Never returns or keeps the login itself.
     """
     base = dict(os.environ if env is None else env)
     routed = [v for v in ROUTE_VARS if base.get(v)]
     if routed:
         raise Refused("no_source", f"refusing the plan: {', '.join(routed)} is set")
-    child = {k: v for k, v in base.items() if k not in _KEY_VARS}
-    proc = (run or subprocess.run)(
-        [claude, "auth", "status", "--json"], capture_output=True, text=True, env=child, timeout=60
-    )
     try:
-        status = json.loads(proc.stdout or "{}")
-    except ValueError:
-        status = {}
-    if not status.get("loggedIn") or status.get("authMethod") != "claude.ai":
+        from aix.claude_cli import claude_cli_login
+    except ImportError:
         raise Refused(
-            "no_source", f"claude is not signed in to a claude.ai plan (method: {status.get('authMethod')!r})"
-        )
-    return {"method": "claude.ai", "plan": status.get("subscriptionType")}
+            "no_source", "the plan needs a recent aix: pip install -U 'tokwallet[claude]'"
+        ) from None
+    try:
+        return claude_cli_login(claude=claude, runner=run, env=base)
+    except (RuntimeError, OSError) as e:  # not signed in to a plan, or claude cannot be run
+        raise Refused("no_source", str(e)) from None
 
 
 def claude_plan(
@@ -256,10 +259,11 @@ def claude_plan(
 
     Each call is one ``claude -p`` with no tools, no MCP servers and no session kept,
     in a fresh private folder (:func:`aix.claude_cli.claude_cli_complete`), one at a time
-    and at least ``pace_s`` apart within this process. Before the first call, and again
+    within this process and at least ``pace_s`` after this source's last one; a call that
+    waits its turn longer than ``timeout_s`` is ``busy``. Before the first call, and again
     every ``check_ttl_s``, the login is checked (:func:`claude_login`). A reply that says
     the plan's limit is reached is ``rate_limit``; a timeout is ``busy``; a lost login is
-    ``no_source``; anything else ``failed``. ``run`` is the ``subprocess.run`` seam.
+    ``no_source``, for this call and the next ``check_ttl_s``; anything else ``failed``. ``run`` is the ``subprocess.run`` seam.
 
     Defaults follow the provider's terms as read on 2026-12-18 (not legal advice): a plan
     drives one person's own scripts and jobs (``purposes`` personal and work), not work
@@ -269,15 +273,28 @@ def claude_plan(
     owner widens either in the wallet file, as an explicit acceptance.
     """
     checked = [float("-inf")]
+    lost = [float("-inf")]  # when a call said that the login is gone
     last = [float("-inf")]
+    one_at_a_time = _PLAN_LOCKS[claude]
 
     def check() -> None:
+        if clock() - lost[0] < check_ttl_s:  # the login check may still see a dead login
+            raise Refused("no_source", _LOGIN_GONE)
         if clock() - checked[0] < check_ttl_s:
             return
         claude_login(claude=claude, run=run)
         checked[0] = clock()
 
     def call(request: Request) -> Spent:
+        # a page server calls from several threads
+        if not one_at_a_time.acquire(timeout=timeout_s):
+            raise Refused("busy", f"other calls kept the plan busy for {timeout_s:g} s")
+        try:
+            return paced_call(request)
+        finally:
+            one_at_a_time.release()
+
+    def paced_call(request: Request) -> Spent:
         from aix.claude_cli import claude_cli_complete, claude_cli_cost
 
         check()
@@ -300,8 +317,8 @@ def claude_plan(
             if _LIMIT_WORDS.search(said):
                 raise Refused("rate_limit", "the plan's limit is reached") from None
             if _LOGIN_WORDS.search(said):
-                checked[0] = float("-inf")
-                raise Refused("no_source", "the plan's login is gone") from None
+                checked[0], lost[0] = float("-inf"), clock()
+                raise Refused("no_source", _LOGIN_GONE) from None
             raise Refused("failed", "claude -p did not complete") from None
         finally:
             last[0] = clock()

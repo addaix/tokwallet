@@ -1,11 +1,15 @@
 """The Claude plan source, with a stand-in for ``claude``: no process is started."""
 
 import json
+import subprocess
+import sys
+import threading
+import time
 from types import SimpleNamespace
 
 import pytest
 
-from tokwallet import Refused, Request, Wallet, claude_login, claude_plan
+from tokwallet import Refused, Request, Wallet, callable_source, claude_login, claude_plan
 
 PLAN = {"loggedIn": True, "authMethod": "claude.ai", "subscriptionType": "max"}
 
@@ -106,3 +110,124 @@ def test_the_plan_defaults_keep_it_off_client_work_and_pages():
     w = Wallet(cfg, kinds=kinds, ledger={})
     assert w.spend("job", "x").text == "the answer"
     assert w.spend("page", "x", origin="https://a.example.org").text == "the answer"
+
+
+def _wallet_with_a_fallback(run):
+    """A grant that tries the plan first, then another source."""
+    kinds = {
+        "claude-plan": lambda sid, **kw: claude_plan(sid, run=run, pace_s=0, **kw),
+        "echo": lambda sid: callable_source(sid, lambda r: "from the fallback", unit="none"),
+    }
+    cfg = {
+        "sources": {"plan": {"kind": "claude-plan"}, "echo": {"kind": "echo"}},
+        "grants": {"job": {"sources": ["plan", "echo"], "caps": [{"calls": 5, "per": "day"}]}},
+    }
+    return Wallet(cfg, kinds=kinds, ledger={})
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        FileNotFoundError("claude"),
+        PermissionError("claude"),
+        subprocess.TimeoutExpired("claude", 60),
+    ],
+)
+def test_without_a_claude_that_runs_the_next_source_is_used(error):
+    def run(argv, **kw):
+        raise error
+
+    assert _wallet_with_a_fallback(run).spend("job", "x").text == "from the fallback"
+    with pytest.raises(Refused) as e:
+        claude_login(run=run, env={})
+    assert e.value.code == "no_source" and e.value.__suppress_context__
+
+
+def test_without_claude_on_the_path_the_next_source_is_used(monkeypatch, tmp_path):
+    monkeypatch.setenv("PATH", str(tmp_path))
+    assert _wallet_with_a_fallback(None).spend("job", "x").text == "from the fallback"
+
+
+def test_without_aix_the_next_source_is_used(monkeypatch):
+    monkeypatch.setitem(sys.modules, "aix.claude_cli", None)
+    assert _wallet_with_a_fallback(FakeClaude()).spend("job", "x").text == "from the fallback"
+
+
+def test_a_plan_token_is_a_plan_login():
+    status = {"loggedIn": True, "authMethod": "oauth_token"}
+    assert claude_login(run=FakeClaude(status=status), env={}) == {
+        "method": "oauth_token",
+        "plan": None,
+    }
+    assert claude_login(run=FakeClaude(), env={}) == {"method": "claude.ai", "plan": "max"}
+
+
+def test_calls_from_several_threads_run_one_at_a_time_and_paced():
+    running, most, starts, ends = [], [], [], []
+    lock = threading.Lock()
+
+    class Slow(FakeClaude):
+        def __call__(self, argv, **kw):
+            if argv[1] != "-p":
+                return super().__call__(argv, **kw)
+            with lock:
+                starts.append(time.monotonic())
+                running.append(1)
+                most.append(len(running))
+            time.sleep(0.03)
+            with lock:
+                running.pop()
+                ends.append(time.monotonic())
+            return super().__call__(argv, **kw)
+
+    src = claude_plan(run=Slow(), pace_s=0.03)
+    threads = [threading.Thread(target=src.call, args=(Request("x"),)) for _ in range(4)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert len(ends) == 4 and max(most) == 1
+    assert all(start - end >= 0.025 for end, start in zip(ends, starts[1:]))
+
+
+def test_a_failed_call_lets_the_next_one_through():
+    src = claude_plan(run=FakeClaude(said="something odd"), pace_s=0)
+    for _ in range(2):
+        with pytest.raises(Refused):
+            src.call(Request("x"))
+
+
+def test_two_sources_of_one_plan_share_the_turn():
+    busy = threading.Event()
+    release = threading.Event()
+
+    class Held(FakeClaude):
+        def __call__(self, argv, **kw):
+            if argv[1] == "-p":
+                busy.set()
+                release.wait(5)
+            return super().__call__(argv, **kw)
+
+    first = threading.Thread(target=claude_plan(run=Held()).call, args=(Request("x"),))
+    first.start()
+    try:
+        assert busy.wait(5)
+        with pytest.raises(Refused) as e:
+            claude_plan("other", run=FakeClaude(), timeout_s=0.05).call(Request("x"))
+        assert e.value.code == "busy"
+    finally:
+        release.set()
+        first.join()
+
+
+def test_a_lost_login_moves_the_next_call_to_the_next_source():
+    now = [0.0]
+    fake = FakeClaude(said="Please run /login")
+    plan = claude_plan(run=fake, clock=lambda: now[0], check_ttl_s=300, pace_s=0)
+    with pytest.raises(Refused):
+        plan.call(Request("x"))
+    with pytest.raises(Refused) as e:  # what the wallet asks before it picks a source
+        plan.check()
+    assert e.value.code == "no_source"
+    now[0] = 301.0
+    plan.check()

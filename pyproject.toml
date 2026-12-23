@@ -30,8 +30,8 @@ Homepage = "https://github.com/addaix/tokwallet"
 
 [project.optional-dependencies]
 # The Claude plan source drives `claude -p` through aix.claude_cli.
-claude = ["aix"]
-dev = ["pytest", "aix"]
+claude = ["aix>=0.0.88"]
+dev = ["pytest", "aix>=0.0.88"]
 
 # enlace_metering is not on PyPI yet: uv installs it from its repository.
 [tool.uv.sources]
