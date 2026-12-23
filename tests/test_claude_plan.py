@@ -195,3 +195,39 @@ def test_a_failed_call_lets_the_next_one_through():
     for _ in range(2):
         with pytest.raises(Refused):
             src.call(Request("x"))
+
+
+def test_two_sources_of_one_plan_share_the_turn():
+    busy = threading.Event()
+    release = threading.Event()
+
+    class Held(FakeClaude):
+        def __call__(self, argv, **kw):
+            if argv[1] == "-p":
+                busy.set()
+                release.wait(5)
+            return super().__call__(argv, **kw)
+
+    first = threading.Thread(target=claude_plan(run=Held()).call, args=(Request("x"),))
+    first.start()
+    try:
+        assert busy.wait(5)
+        with pytest.raises(Refused) as e:
+            claude_plan("other", run=FakeClaude(), timeout_s=0.05).call(Request("x"))
+        assert e.value.code == "busy"
+    finally:
+        release.set()
+        first.join()
+
+
+def test_a_lost_login_moves_the_next_call_to_the_next_source():
+    now = [0.0]
+    fake = FakeClaude(said="Please run /login")
+    plan = claude_plan(run=fake, clock=lambda: now[0], check_ttl_s=300, pace_s=0)
+    with pytest.raises(Refused):
+        plan.call(Request("x"))
+    with pytest.raises(Refused) as e:  # what the wallet asks before it picks a source
+        plan.check()
+    assert e.value.code == "no_source"
+    now[0] = 301.0
+    plan.check()

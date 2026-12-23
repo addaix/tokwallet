@@ -160,9 +160,10 @@ class Wallet:
         in the owner's file still loads, with a warning, so that a consumer in use does
         not stop, nor the others with it.
         """
-        if any(c.calls is not None for c in grant.caps):
+        if grant.off or any(c.calls is not None for c in grant.caps):
             return
-        uncapped = [s for s in grant.sources if s in sources and sources[s].unit == "credits"]
+        used = [sources[s] for s in grant.sources if s in sources]
+        uncapped = [s.id for s in used if s.unit == "credits" and grant.purpose in s.purposes]
         if not uncapped:
             return
         problem = (
@@ -316,7 +317,7 @@ class Wallet:
         except Refused as e:
             billed = {"cost_usd": 0.0}
             if e.spent is not None:  # refused, but billed (a model's refusal)
-                billed = self._spent_fields(src, e.spent, chosen)
+                billed = self._spent_fields(src, e.spent, chosen, held=held)
             elif e.maybe_billed:  # may have been billed: keep the worst case
                 billed = {"cost_usd": held or 0.0, "cost_unknown": True}
             self.ledger.record({**entry, **billed, "status": "refused", "code": e.code})
@@ -328,23 +329,36 @@ class Wallet:
         if failure is not None:
             self.ledger.record({**entry, "status": "error", "code": "failed"})
             raise Refused("failed", failure)
-        fields = self._spent_fields(src, spent, chosen)
-        if spent.cost is None and src.unit == "usd":  # keep the worst case, if there is one
-            fields.update(cost_usd=held or 0.0, cost_unknown=True)
-            if not held:
-                warnings.warn(
-                    f"source {src.id!r} spends dollars but did not say what this call cost, so the "
-                    "usd caps do not count it: return a Spent with its cost, or give the source "
-                    "unit='none'",
-                    stacklevel=2,
-                )
+        fields = self._spent_fields(src, spent, chosen, held=held)
         self.ledger.record({**entry, **fields, "status": "done"})
+        if spent.cost is None and not held and src.unit in ("usd", "none"):
+            self._warn_uncounted(src, grant)
         return spent
 
     @staticmethod
-    def _spent_fields(src: Source, spent: Spent, chosen: Optional[str]) -> dict:
+    def _warn_uncounted(src: Source, grant: Grant) -> None:
+        """Say that a call without a cost was not counted, when only dollars limit the grant.
+
+        Never an error, even where warnings are: the call is done, and its answer paid for.
+        """
+        if src.unit == "none" and any(c.calls is not None for c in grant.caps):
+            return
+        with contextlib.suppress(UserWarning):
+            warnings.warn(
+                f"source {src.id!r} did not say what this call cost, so the usd caps of "
+                f"{grant.consumer!r} do not count it: return a Spent with its cost, or, for a "
+                "source that costs nothing, set unit='none' and give the grant a calls cap",
+                stacklevel=3,
+            )
+
+    @staticmethod
+    def _spent_fields(src: Source, spent: Spent, chosen: Optional[str], *, held: Optional[float]) -> dict:
         cost = float(spent.cost) if spent.cost is not None else 0.0
+        unknown = spent.cost is None and src.unit == "usd"
+        if unknown:  # keep the worst case, if there is one
+            cost = held or 0.0
         return {
+            **({"cost_unknown": True} if unknown else {}),
             "model": spent.model or chosen,
             "input_tokens": spent.input_tokens,
             "output_tokens": spent.output_tokens,

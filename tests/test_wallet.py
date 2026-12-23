@@ -1,6 +1,7 @@
 """The wallet: grants, caps, the record, purposes and pages, on invented data."""
 
 import json
+import warnings
 from datetime import datetime, timezone
 
 import pytest
@@ -267,7 +268,7 @@ def test_a_dollar_call_of_unknown_cost_says_so():
     ledger = {}
     plain = {"stub": lambda sid, **kw: callable_source(sid, lambda r: "text", models=("small",))}
     w = Wallet(config(), kinds=plain, ledger=ledger, now=at())
-    with pytest.warns(UserWarning, match="usd caps do not count it"):
+    with pytest.warns(UserWarning, match="usd caps of 'digest' do not count it"):
         w.spend("digest", "x")
     (entry,) = ledger.values()
     assert entry["cost_unknown"] is True and entry["cost_usd"] == 0.0
@@ -284,3 +285,46 @@ def test_a_dollar_call_of_unknown_cost_keeps_its_estimate():
     with pytest.raises(Refused) as e:
         w.spend("digest", "x")
     assert e.value.code == "no_credit"
+
+
+def test_the_answer_is_kept_where_warnings_are_errors():
+    ledger = {}
+    plain = {"stub": lambda sid, **kw: callable_source(sid, lambda r: "text", models=("small",))}
+    w = Wallet(config(), kinds=plain, ledger=ledger, now=at())
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        assert w.spend("digest", "x").text == "text"
+    assert [e["status"] for e in ledger.values()] == ["done"]
+
+
+@pytest.mark.parametrize("calls_cap", [True, False])
+def test_a_free_source_needs_a_calls_cap_to_be_limited(calls_cap):
+    def free(sid, **kw):
+        return callable_source(sid, lambda r: "t", unit="none", models=("small",))
+
+    caps = [{"usd": 1, "per": "month"}] + [{"calls": 9, "per": "day"}] * calls_cap
+    w = Wallet(config(caps=caps), kinds={"stub": free}, ledger={}, now=at())
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        w.spend("digest", "x")
+    assert len(caught) == (0 if calls_cap else 1)
+
+
+def test_a_refusal_of_unknown_cost_keeps_its_estimate():
+    def call(request):
+        raise Refused("declined", spent=Spent(text=""))
+
+    ledger = {}
+    source = Source("a", call, estimate=lambda r: 0.4)
+    cfg = config(caps=[{"usd": 1, "per": "month"}])
+    w = Wallet(cfg, kinds=kinds(), sources={"a": source}, ledger=ledger, now=at())
+    with pytest.raises(Refused):
+        w.spend("digest", "x")
+    (entry,) = ledger.values()
+    assert entry["cost_usd"] == 0.4 and entry["cost_unknown"] is True
+
+
+def test_a_grant_that_is_off_is_not_refused():
+    cfg, kw = _credits([{"usd": 5, "per": "month"}])
+    cfg["grants"]["digest"]["off"] = True
+    Wallet(cfg, **kw)
