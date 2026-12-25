@@ -27,6 +27,7 @@ the answer.
 from __future__ import annotations
 
 import contextlib
+import math
 import os
 import secrets
 import threading
@@ -84,6 +85,19 @@ def _file_lock(path: Optional[Path]) -> Iterator[None]:
             fcntl.flock(fh, fcntl.LOCK_UN)
 
 
+def _amount(cost: Any) -> Optional[float]:
+    """``cost`` as an amount a cap can count, or None: not a number, endless or negative."""
+    try:
+        amount = float(cost)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return amount if math.isfinite(amount) and amount >= 0 else None
+
+
+def _only_dollars_limit(grant: Grant) -> bool:
+    return all(c.calls is None for c in grant.caps)
+
+
 class Wallet:
     """Spend the owner's capacity, per consumer, as the owner's grants allow.
 
@@ -97,7 +111,9 @@ class Wallet:
     disk that several processes share needs one). ``now``: the clock. A grant that lists a
     source counted in dollars must have a ``usd`` cap: the file is refused otherwise. One
     whose only caps are in dollars may not list a source counted in credits, which they
-    never count: a ``config`` mapping is refused, a file loads with a warning.
+    never count: a ``config`` mapping is refused, a file loads with a warning. Where only
+    dollars limit a grant, a dollar call that ends without its cost, and had no estimate,
+    uses up the ``usd`` caps of its period, since nothing can tell what is left of them.
     """
 
     def __init__(
@@ -160,7 +176,7 @@ class Wallet:
         in the owner's file still loads, with a warning, so that a consumer in use does
         not stop, nor the others with it.
         """
-        if grant.off or any(c.calls is not None for c in grant.caps):
+        if grant.off or not _only_dollars_limit(grant):
             return
         used = [sources[s] for s in grant.sources if s in sources]
         uncapped = [s.id for s in used if s.unit == "credits" and grant.purpose in s.purposes]
@@ -235,13 +251,16 @@ class Wallet:
         return model
 
     # ------------------------------------------------------------------ caps
-    def _cap_state(self, consumer: str, cap: Cap, now: datetime) -> dict:
+    def _cap_state(self, consumer: str, grant: Grant, cap: Cap, now: datetime) -> dict:
         start, resets = _period_bounds(now, cap.per)
         if cap.calls is not None:
             used: float = self.ledger.count_since(consumer, start)
             limit: float = cap.calls
         else:
-            used, limit = self.ledger.spend_since(consumer, start), float(cap.usd)
+            limit = float(cap.usd)
+            used = self.ledger.spend_since(
+                consumer, start, lower_bound_at_proposed=_only_dollars_limit(grant)
+            )
         return {
             "per": cap.per,
             "unit": "calls" if cap.calls is not None else "usd",
@@ -255,7 +274,10 @@ class Wallet:
             if cap.calls is not None:
                 policy, code = call_count_cap(cap.calls, period=cap.per), "rate_limit"
             else:
-                policy, code = credit_cap(float(cap.usd), period=cap.per), "no_credit"
+                policy = credit_cap(
+                    float(cap.usd), period=cap.per, lower_bound_at_proposed=_only_dollars_limit(grant)
+                )
+                code = "no_credit"
             decision = policy(
                 GateRequest(principal=consumer, ledger=self.ledger, now=now, proposed_cost_usd=proposed)
             )
@@ -284,7 +306,9 @@ class Wallet:
         A source that can price a call before sending it (:attr:`Source.estimate`, in
         dollars) has its worst case checked against the dollar caps and held on the record
         while the call runs, so concurrent calls cannot together cross a cap; the record
-        then gets the call's real cost.
+        then gets the call's real cost. When a dollar source gives neither an estimate nor
+        a cost, and only dollar caps limit the grant, the answer is returned and the caps of
+        the period count as reached: a calls cap in the grant lets such calls go on.
         """
         grant = self.grant(consumer)
         page = origin is not None
@@ -317,7 +341,7 @@ class Wallet:
         except Refused as e:
             billed = {"cost_usd": 0.0}
             if e.spent is not None:  # refused, but billed (a model's refusal)
-                billed = self._spent_fields(src, e.spent, chosen, held=held)
+                billed = self._spent_fields(src, e.spent, chosen, held=held, grant=grant)
             elif e.maybe_billed:  # may have been billed: keep the worst case
                 billed = {"cost_usd": held or 0.0, "cost_unknown": True}
             self.ledger.record({**entry, **billed, "status": "refused", "code": e.code})
@@ -329,9 +353,9 @@ class Wallet:
         if failure is not None:
             self.ledger.record({**entry, "status": "error", "code": "failed"})
             raise Refused("failed", failure)
-        fields = self._spent_fields(src, spent, chosen, held=held)
+        fields = self._spent_fields(src, spent, chosen, held=held, grant=grant)
         self.ledger.record({**entry, **fields, "status": "done"})
-        if spent.cost is None and not held and src.unit in ("usd", "none"):
+        if _amount(spent.cost) is None and not held and src.unit in ("usd", "none"):
             self._warn_uncounted(src, grant)
         return spent
 
@@ -341,28 +365,35 @@ class Wallet:
 
         Never an error, even where warnings are: the call is done, and its answer paid for.
         """
-        if src.unit == "none" and any(c.calls is not None for c in grant.caps):
+        if src.unit == "none" and not _only_dollars_limit(grant):
             return
+        stops = src.unit == "usd" and src.estimate is None and _only_dollars_limit(grant)
+        then = " and count as reached until their period ends" if stops else ""
         with contextlib.suppress(UserWarning):
             warnings.warn(
                 f"source {src.id!r} did not say what this call cost, so the usd caps of "
-                f"{grant.consumer!r} do not count it: return a Spent with its cost, or, for a "
-                "source that costs nothing, set unit='none' and give the grant a calls cap",
+                f"{grant.consumer!r} do not count it{then}: return a Spent with its cost, or, for "
+                "a source that costs nothing, set unit='none' and give the grant a calls cap",
                 stacklevel=3,
             )
 
     @staticmethod
-    def _spent_fields(src: Source, spent: Spent, chosen: Optional[str], *, held: Optional[float]) -> dict:
-        cost = float(spent.cost) if spent.cost is not None else 0.0
-        unknown = spent.cost is None and src.unit == "usd"
-        if unknown:  # keep the worst case, if there is one
-            cost = held or 0.0
+    def _spent_fields(
+        src: Source, spent: Spent, chosen: Optional[str], *, held: Optional[float], grant: Grant
+    ) -> dict:
+        known = _amount(spent.cost)
+        cost, marks = known or 0.0, {}
+        if known is None and src.unit == "usd":  # keep the worst case, if there is one
+            cost, marks = held or 0.0, {"cost_unknown": True}
+            if held is None:  # else it can have cost all that the caps allow
+                most = max((float(c.usd) for c in grant.caps if c.usd is not None), default=0.0)
+                marks.update(cost_is_lower_bound=True, proposed_cost_usd=most)
         return {
-            **({"cost_unknown": True} if unknown else {}),
+            **marks,
             "model": spent.model or chosen,
             "input_tokens": spent.input_tokens,
             "output_tokens": spent.output_tokens,
-            "cost": spent.cost,
+            "cost": known,
             # what usd caps count: dollars, or a plan's list-price figure
             "cost_usd": cost if src.unit in ("usd", "none") else 0.0,
         }
@@ -383,7 +414,7 @@ class Wallet:
             usage["calls"] += 1
             usage["input_tokens"] += spent.input_tokens
             usage["output_tokens"] += spent.output_tokens
-            usage["cost"] += spent.cost or 0.0
+            usage["cost"] += _amount(spent.cost) or 0.0
             complete.sources[spent.source] += 1
             return spent.text
 
@@ -412,7 +443,7 @@ class Wallet:
                 "origins": list(g.origins),
                 "off": g.off,
                 "why": g.why,
-                "caps": [self._cap_state(name, c, now) for c in g.caps],
+                "caps": [self._cap_state(name, g, c, now) for c in g.caps],
             }
         return out
 

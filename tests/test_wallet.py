@@ -329,3 +329,59 @@ def test_a_grant_that_is_off_is_not_refused():
     cfg, kw = _credits([{"usd": 5, "per": "month"}])
     cfg["grants"]["digest"]["off"] = True
     Wallet(cfg, **kw)
+
+
+# --- dollar calls whose cost is never known -----------------------------------------
+
+
+def _unpriced(*, caps, ledger, fn=lambda r: "text"):
+    plain = {"stub": lambda sid, **kw: callable_source(sid, fn, models=("small",))}
+    return Wallet(config(caps=caps), kinds=plain, ledger=ledger, now=at())
+
+
+@pytest.mark.filterwarnings("ignore:source 'a' did not say")
+def test_a_dollar_call_of_unknown_cost_uses_up_the_dollar_caps():
+    ledger = {}
+    caps = [{"usd": 5, "per": "month"}, {"usd": 1, "per": "day"}]
+    assert _unpriced(caps=caps, ledger=ledger).spend("digest", "x").text == "text"
+    w = _unpriced(caps=caps, ledger=ledger)  # as another process, on the same record
+    with pytest.raises(Refused) as e:
+        w.spend("digest", "x")
+    assert e.value.code == "no_credit" and len(ledger) == 1
+    assert all(c["used"] >= c["limit"] for c in w.status("digest")["digest"]["caps"])
+    (entry,) = ledger.values()
+    assert entry["cost"] is None and entry["cost_usd"] == 0.0  # the record invents no cost
+
+
+@pytest.mark.filterwarnings("ignore:source 'a' did not say")
+def test_a_calls_cap_lets_calls_of_unknown_cost_go_on():
+    ledger, usd = {}, {"usd": 5, "per": "month"}
+    _unpriced(caps=[usd], ledger=ledger).spend("digest", "x")
+    w = _unpriced(caps=[usd, {"calls": 2, "per": "day"}], ledger=ledger)  # the owner adds one
+    assert w.spend("digest", "x").text == "text"
+    assert w.status("digest")["digest"]["caps"][0]["used"] == 0
+    with pytest.raises(Refused) as e:
+        w.spend("digest", "x")
+    assert e.value.code == "rate_limit"
+
+
+@pytest.mark.filterwarnings("ignore:source 'a' did not say")
+@pytest.mark.parametrize("cost", [float("nan"), float("inf"), -3.0, "a lot"])
+def test_a_cost_that_is_not_an_amount_is_an_unknown_one(cost):
+    ledger = {}
+    w = _unpriced(
+        caps=[{"usd": 5, "per": "month"}], ledger=ledger, fn=lambda r: Spent(text="text", cost=cost)
+    )
+    assert w.spend("digest", "x").text == "text"
+    (entry,) = ledger.values()
+    assert entry["status"] == "done" and entry["cost_unknown"] is True and entry["cost_usd"] == 0.0
+    with pytest.raises(Refused):
+        w.spend("digest", "x")
+
+
+def test_a_known_cost_is_counted_as_before():
+    w = _unpriced(caps=[{"usd": 1, "per": "month"}], ledger={}, fn=lambda r: Spent(text="t", cost=0.4))
+    for _ in range(3):
+        w.spend("digest", "x")
+    with pytest.raises(Refused):
+        w.spend("digest", "x")
