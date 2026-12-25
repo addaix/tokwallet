@@ -125,8 +125,8 @@ class Wallet:
     whose only caps are in dollars may not list a source counted in credits, which they
     never count: a ``config`` mapping is refused, a file loads with a warning. Where only
     dollars limit a grant, a dollar call that is answered without its cost (or refused, as
-    billed without saying how much), and had no estimate, uses up the ``usd`` caps of its period, since nothing can tell what is left
-    of them. Only a calls cap limits calls that fail, or run side by side, without one.
+    billed without saying how much), and had no estimate (or one of 0), uses up the
+    ``usd`` caps of its period, since nothing can tell what is left of them. Only a calls cap limits calls that fail, or run side by side, without one.
     """
 
     def __init__(
