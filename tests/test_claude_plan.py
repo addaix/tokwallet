@@ -232,3 +232,25 @@ def test_a_lost_login_moves_the_next_call_to_the_next_source():
     assert e.value.code == "no_source"
     now[0] = 301.0
     plan.check()
+
+
+def test_the_cli_named_by_the_wallet_pays_for_the_call_it_was_checked_for():
+    fake = FakeClaude()
+    claude_plan(run=fake, claude="/opt/other/claude", pace_s=0).call(Request("hello"))
+    assert [argv[0] for argv, _ in fake.calls] == ["/opt/other/claude"] * 2  # check, call
+
+
+@pytest.mark.parametrize("gone", [FileNotFoundError, PermissionError])
+def test_a_cli_that_goes_away_after_the_check_is_refused_and_checked_again(gone):
+    fake, now = FakeClaude(), [0.0]
+
+    def run(argv, **kw):
+        if argv[1] == "-p":
+            raise gone(argv[0])
+        return fake(argv, **kw)
+
+    src = claude_plan(run=run, pace_s=0, clock=lambda: now[0])
+    for checks in (1, 2):
+        with pytest.raises(Refused) as e:
+            src.call(Request("hello"))
+        assert e.value.code == "no_source" and len(fake.calls) == checks

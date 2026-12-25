@@ -263,7 +263,9 @@ def claude_plan(
     waits its turn longer than ``timeout_s`` is ``busy``. Before the first call, and again
     every ``check_ttl_s``, the login is checked (:func:`claude_login`). A reply that says
     the plan's limit is reached is ``rate_limit``; a timeout is ``busy``; a lost login is
-    ``no_source``, for this call and the next ``check_ttl_s``; anything else ``failed``. ``run`` is the ``subprocess.run`` seam.
+    ``no_source``, for this call and the next ``check_ttl_s``; a ``claude`` that cannot be
+    run is ``no_source``; anything else ``failed``. ``claude`` is the command or path of
+    the CLI, for the login check and the calls alike; ``run`` is the ``subprocess.run`` seam.
 
     Defaults follow the provider's terms as read on 2026-12-18 (not legal advice): a plan
     drives one person's own scripts and jobs (``purposes`` personal and work), not work
@@ -308,10 +310,18 @@ def claude_plan(
         extra = ("--effort", effort) if effort else ()
         try:
             done = claude_cli_complete(
-                messages, model=f"claude-cli/{model}", timeout=timeout_s, extra_args=extra, runner=run
+                messages,
+                model=f"claude-cli/{model}",
+                timeout=timeout_s,
+                extra_args=extra,
+                claude=claude,
+                runner=run,
             )
         except subprocess.TimeoutExpired:
             raise Refused("busy", f"claude -p took longer than {timeout_s:g} s") from None
+        except OSError:  # gone since the last check
+            checked[0] = float("-inf")
+            raise Refused("no_source", "claude cannot be run") from None
         except RuntimeError as e:
             said = str(e)
             if _LIMIT_WORDS.search(said):
