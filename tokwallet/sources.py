@@ -296,15 +296,21 @@ def claude_plan(
         finally:
             one_at_a_time.release()
 
+    ran = [False]  # whether the call under way got as far as a ``claude`` that ran
+
     def start(argv: Sequence[str], **kwargs: Any) -> Any:
         """``run``, telling a ``claude`` that did not start from one that did."""
         try:
-            return (run or subprocess.run)(argv, **kwargs)
+            done = (run or subprocess.run)(argv, **kwargs)
+            ran[0] = True
+            return done
         except (FileNotFoundError, NotADirectoryError, PermissionError):
             checked[0] = float("-inf")  # it could at the last check: look again
             raise Refused("no_source", "claude cannot be run") from None
         except OSError as e:  # the prompt is too long for a command line, no memory...
             raise Refused("failed", f"claude did not start: {type(e).__name__}") from None
+        except UnicodeDecodeError:  # it answered, with something that is not text
+            raise Refused("failed", "claude -p wrote no text", maybe_billed=True) from None
 
     def paced_call(request: Request) -> Spent:
         from aix.claude_cli import claude_cli_complete, claude_cli_cost
@@ -318,6 +324,7 @@ def claude_plan(
         messages = [{"role": "system", "content": request.system}] if request.system else []
         messages.append({"role": "user", "content": request.prompt})
         extra = ("--effort", effort) if effort else ()
+        ran[0] = False
         try:
             done = claude_cli_complete(
                 messages,
@@ -332,9 +339,9 @@ def claude_plan(
         except subprocess.TimeoutExpired:
             detail = f"claude -p took longer than {timeout_s:g} s"
             raise Refused("busy", detail, maybe_billed=True) from None
-        except OSError as e:  # before or after the call, in its folder: it may have been made
+        except (OSError, ValueError) as e:  # in the call's folder, or a prompt it cannot take
             detail = f"around claude -p: {type(e).__name__}"
-            raise Refused("failed", detail, maybe_billed=True) from None
+            raise Refused("failed", detail, maybe_billed=ran[0]) from None
         except RuntimeError as e:
             said = str(e)
             if _LIMIT_WORDS.search(said):
@@ -342,7 +349,8 @@ def claude_plan(
             if _LOGIN_WORDS.search(said):
                 checked[0], lost[0] = float("-inf"), clock()
                 raise Refused("no_source", _LOGIN_GONE) from None
-            raise Refused("failed", "claude -p did not complete") from None
+            detail = "claude -p did not complete"
+            raise Refused("failed", detail, maybe_billed=ran[0]) from None
         finally:
             last[0] = clock()
         usage = done.usage

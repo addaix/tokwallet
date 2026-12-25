@@ -278,8 +278,23 @@ def test_a_failure_says_whether_the_call_may_have_been_billed(monkeypatch):
     assert _refusal(_fails_with(FileNotFoundError("claude"))) == ("no_source", False)
     assert _refusal(_fails_with(subprocess.TimeoutExpired("claude", 60))) == ("busy", True)
 
-    def answered_then_failed(*args, runner, **kwargs):
-        raise PermissionError("the call's folder cannot be removed")
+    assert _refusal(_fails_with(ValueError("embedded null byte"))) == ("failed", False)
+    not_text = UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid start byte")
+    assert _refusal(_fails_with(not_text)) == ("failed", True)
 
-    monkeypatch.setattr("aix.claude_cli.claude_cli_complete", answered_then_failed)
-    assert _refusal() == ("failed", True)
+    def killed(argv, **kw):
+        if argv[1] == "-p":
+            return SimpleNamespace(returncode=137, stdout="", stderr="")
+        return FakeClaude()(argv, **kw)
+
+    assert _refusal(killed) == ("failed", True)
+
+    for call_made in (True, False):  # an error in the call's folder, after or before it
+
+        def fails(*args, runner, **kwargs):
+            if call_made:
+                runner(["claude", "-p"], input="")
+            raise PermissionError("the call's folder")
+
+        monkeypatch.setattr("aix.claude_cli.claude_cli_complete", fails)
+        assert _refusal() == ("failed", call_made)
