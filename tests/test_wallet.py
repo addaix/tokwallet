@@ -430,3 +430,101 @@ def test_the_answer_carries_only_a_cost_that_is_an_amount():
         caps=[{"usd": 5, "per": "month"}], ledger={}, fn=lambda r: Spent(text="t", cost=float("nan"))
     )
     assert w.spend("digest", "x").cost is None
+
+
+class _Answer:
+    """An answer with the attributes of a Spent that is not one."""
+
+    text, cost = "text", 2.0
+
+
+class _OwnSpent(Spent):
+    def __init__(self, text):
+        super().__init__(text=text, cost=2.0)
+
+
+@pytest.mark.parametrize("answer", [_Answer(), _OwnSpent("text")])
+def test_an_answer_like_a_spent_is_counted(answer):
+    ledger = {}
+    source = Source("a", lambda r: answer)
+    cfg = config(caps=[{"usd": 5, "per": "month"}])
+    w = Wallet(cfg, kinds=kinds(), sources={"a": source}, ledger=ledger, now=at())
+    assert [w.spend("digest", "x").cost for _ in range(3)] == [2.0, 2.0, 2.0]
+    with pytest.raises(Refused) as e:
+        w.spend("digest", "x")
+    assert e.value.code == "no_credit"
+    assert [r["status"] for r in ledger.values()] == ["done"] * 3
+
+
+@pytest.mark.filterwarnings("ignore:source 'a' did not say")
+@pytest.mark.parametrize("answer", ["text", None, {"text": "t"}])
+def test_an_answer_of_another_type_is_of_unknown_cost(answer):
+    source = Source("a", lambda r: answer)
+    cfg = config(caps=[{"usd": 5, "per": "month"}])
+    w = Wallet(cfg, kinds=kinds(), sources={"a": source}, ledger={}, now=at())
+    assert w.spend("digest", "x").text == str(answer)
+    with pytest.raises(Refused) as e:
+        w.spend("digest", "x")
+    assert e.value.code == "no_credit"
+
+
+@pytest.mark.filterwarnings("ignore:source 'a' did not say")
+@pytest.mark.parametrize("estimate", [float("nan"), -1.0])
+def test_an_estimate_that_is_not_an_amount_is_none(estimate):
+    ledger = {}
+    source = Source("a", lambda r: Spent(text="text"), estimate=lambda r: estimate)
+    cfg = config(caps=[{"usd": 5, "per": "month"}])
+    w = Wallet(cfg, kinds=kinds(), sources={"a": source}, ledger=ledger, now=at())
+    w.spend("digest", "x")
+    assert [r["cost_usd"] for r in ledger.values()] == [0.0]
+    with pytest.raises(Refused) as e:
+        w.spend("digest", "x")
+    assert e.value.code == "no_credit"
+
+
+def test_an_endless_estimate_is_refused_before_the_call():
+    called = []
+    source = Source("a", called.append, estimate=lambda r: float("inf"))
+    cfg = config(caps=[{"usd": 5, "per": "month"}])
+    with pytest.raises(Refused) as e:
+        Wallet(cfg, kinds=kinds(), sources={"a": source}, ledger={}, now=at()).spend("digest", "x")
+    assert e.value.code == "no_credit" and not called
+
+
+@pytest.mark.parametrize("cost", [None, float("nan")])
+@pytest.mark.parametrize("refuses", [True, False])
+def test_a_warning_that_cannot_be_shown_changes_nothing(monkeypatch, refuses, cost):
+    def call(request):
+        if refuses:
+            raise Refused("declined", spent=Spent(text="", cost=cost))
+        return Spent(text="text", cost=cost)
+
+    def broken(*args, **kwargs):
+        raise RuntimeError("no place to show it")
+
+    monkeypatch.setattr(warnings, "showwarning", broken)
+    warnings.simplefilter("always")
+    ledger = {}
+    w = _unpriced(caps=[{"usd": 5, "per": "month"}], ledger=ledger, fn=call)
+    if refuses:
+        with pytest.raises(Refused) as e:
+            w.spend("digest", "x")
+        assert e.value.code == "declined"
+    else:
+        assert w.spend("digest", "x").text == "text"
+    assert [r["status"] for r in ledger.values()] == ["refused" if refuses else "done"]
+    with pytest.raises(Refused) as e:
+        w.spend("digest", "x")
+    assert e.value.code == "no_credit"
+
+
+def test_a_free_call_without_a_cost_is_recorded_so_and_goes_on():
+    ledger = {}
+    source = Source("a", lambda r: Spent(text="text", unit="none"), unit="none")
+    cfg = config(caps=[{"usd": 5, "per": "month"}])
+    w = Wallet(cfg, kinds=kinds(), sources={"a": source}, ledger=ledger, now=at())
+    for _ in range(2):
+        with pytest.warns(UserWarning) as said:
+            w.spend("digest", "x")
+        assert "count as reached" not in str(said[0].message)
+    assert [r["cost_unknown"] for r in ledger.values()] == [True, True]

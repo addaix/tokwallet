@@ -33,7 +33,7 @@ import secrets
 import threading
 import warnings
 from collections import Counter
-from dataclasses import replace
+from dataclasses import fields
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterator, Mapping, MutableMapping, Optional, Union
@@ -95,6 +95,17 @@ def _amount(cost: Any) -> Optional[float]:
     return amount if math.isfinite(amount) and amount >= 0 else None
 
 
+def _answer(out: Any) -> Spent:
+    """What a source returned, as a plain :class:`Spent` whose cost is an amount or None.
+
+    The call is over and may be paid for, so an answer of another shape is kept as its text.
+    """
+    if not hasattr(out, "text"):
+        return Spent(text=str(out))
+    values = {f.name: getattr(out, f.name, f.default) for f in fields(Spent) if f.name != "text"}
+    return Spent(text=out.text, **{**values, "cost": _amount(values["cost"])})
+
+
 def _only_dollars_limit(grant: Grant) -> bool:
     return all(c.calls is None for c in grant.caps)
 
@@ -113,8 +124,8 @@ class Wallet:
     source counted in dollars must have a ``usd`` cap: the file is refused otherwise. One
     whose only caps are in dollars may not list a source counted in credits, which they
     never count: a ``config`` mapping is refused, a file loads with a warning. Where only
-    dollars limit a grant, a dollar call that is answered without its cost, and had no
-    estimate, uses up the ``usd`` caps of its period, since nothing can tell what is left
+    dollars limit a grant, a dollar call that is answered without its cost (or refused, as
+    billed without saying how much), and had no estimate, uses up the ``usd`` caps of its period, since nothing can tell what is left
     of them. Only a calls cap limits calls that fail, or run side by side, without one.
     """
 
@@ -320,6 +331,8 @@ class Wallet:
         chosen = self._model(grant, src, model)
         request = Request(prompt=prompt, system=system, model=chosen, max_tokens=max_tokens)
         held = float(src.estimate(request)) if src.estimate and src.unit == "usd" else None
+        if held is not None and not held >= 0:  # not an amount: no estimate
+            held = None
         now = self.now()
         entry = {
             "principal": consumer,
@@ -339,16 +352,17 @@ class Wallet:
             self._gate(consumer, grant, now, proposed=held)
             self.ledger.record(entry)
         try:
-            spent = src.call(request)
+            spent = _answer(src.call(request))
         except Refused as e:
-            billed = {"cost_usd": 0.0}
+            billed, refused = {"cost_usd": 0.0}, None
             if e.spent is not None:  # refused, but billed (a model's refusal)
-                refused = replace(e.spent, cost=_amount(e.spent.cost))
+                refused = _answer(e.spent)
                 billed = self._spent_fields(src, refused, chosen, held=held, grant=grant)
-                self._warn_uncounted(src, grant, refused, held=held)
             elif e.maybe_billed:  # may have been billed: keep the worst case
                 billed = {"cost_usd": held or 0.0, "cost_unknown": True}
             self.ledger.record({**entry, **billed, "status": "refused", "code": e.code})
+            if refused is not None:
+                self._warn_uncounted(src, grant, refused, held=held)
             raise
         except Exception as e:  # a source's own words are never passed on, nor chained
             failure = type(e).__name__
@@ -358,9 +372,8 @@ class Wallet:
             marks = {"cost_unknown": True} if src.unit == "usd" else {}  # it may have been billed
             self.ledger.record({**entry, **marks, "status": "error", "code": "failed"})
             raise Refused("failed", failure)
-        spent = replace(spent, cost=_amount(spent.cost))
-        fields = self._spent_fields(src, spent, chosen, held=held, grant=grant)
-        self.ledger.record({**entry, **fields, "status": "done"})
+        counted = self._spent_fields(src, spent, chosen, held=held, grant=grant)
+        self.ledger.record({**entry, **counted, "status": "done"})
         self._warn_uncounted(src, grant, spent, held=held)
         return spent
 
@@ -377,7 +390,7 @@ class Wallet:
             return
         stops = src.unit == "usd" and only_dollars
         then = " (they count as reached until their period ends)" if stops else ""
-        with contextlib.suppress(UserWarning):
+        with contextlib.suppress(Exception):
             warnings.warn(
                 f"source {src.id!r} did not say what this call cost, so the usd caps of "
                 f"{grant.consumer!r} do not count it{then}: return a Spent with its cost, or, for "
@@ -389,9 +402,10 @@ class Wallet:
     def _spent_fields(
         src: Source, spent: Spent, chosen: Optional[str], *, held: Optional[float], grant: Grant
     ) -> dict:
-        cost, marks = spent.cost or 0.0, {}
-        if spent.cost is None and src.unit == "usd":  # keep the worst case, if there is one
-            cost, marks = held or 0.0, {"cost_unknown": True}
+        cost = spent.cost or 0.0
+        marks: dict = {"cost_unknown": True} if spent.cost is None and src.unit != "credits" else {}
+        if spent.cost is None and src.unit == "usd":
+            cost = held or 0.0  # keep the worst case, if there is one
             if not held:  # else it can have cost all that the caps allow
                 limits = [float(c.usd) for c in grant.caps if c.usd is not None]
                 most = max(filter(math.isfinite, limits), default=0.0)
