@@ -296,6 +296,16 @@ def claude_plan(
         finally:
             one_at_a_time.release()
 
+    def start(argv: Sequence[str], **kwargs: Any) -> Any:
+        """``run``, telling a ``claude`` that did not start from one that did."""
+        try:
+            return (run or subprocess.run)(argv, **kwargs)
+        except (FileNotFoundError, NotADirectoryError, PermissionError):
+            checked[0] = float("-inf")  # it could at the last check: look again
+            raise Refused("no_source", "claude cannot be run") from None
+        except OSError as e:  # the prompt is too long for a command line, no memory...
+            raise Refused("failed", f"claude did not start: {type(e).__name__}") from None
+
     def paced_call(request: Request) -> Spent:
         from aix.claude_cli import claude_cli_complete, claude_cli_cost
 
@@ -315,13 +325,16 @@ def claude_plan(
                 timeout=timeout_s,
                 extra_args=extra,
                 claude=claude,
-                runner=run,
+                runner=start,
             )
+        except Refused:
+            raise
         except subprocess.TimeoutExpired:
-            raise Refused("busy", f"claude -p took longer than {timeout_s:g} s") from None
-        except OSError:  # gone since the last check
-            checked[0] = float("-inf")
-            raise Refused("no_source", "claude cannot be run") from None
+            detail = f"claude -p took longer than {timeout_s:g} s"
+            raise Refused("busy", detail, maybe_billed=True) from None
+        except OSError as e:  # before or after the call, in its folder: it may have been made
+            detail = f"around claude -p: {type(e).__name__}"
+            raise Refused("failed", detail, maybe_billed=True) from None
         except RuntimeError as e:
             said = str(e)
             if _LIMIT_WORDS.search(said):

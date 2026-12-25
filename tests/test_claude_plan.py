@@ -1,5 +1,6 @@
 """The Claude plan source, with a stand-in for ``claude``: no process is started."""
 
+import errno
 import json
 import subprocess
 import sys
@@ -254,3 +255,31 @@ def test_a_cli_that_goes_away_after_the_check_is_refused_and_checked_again(gone)
         with pytest.raises(Refused) as e:
             src.call(Request("hello"))
         assert e.value.code == "no_source" and len(fake.calls) == checks
+
+
+def _refusal(run=None, **kwargs):
+    with pytest.raises(Refused) as e:
+        claude_plan(run=run or FakeClaude(), pace_s=0, **kwargs).call(Request("hello"))
+    return e.value.code, e.value.maybe_billed
+
+
+def _fails_with(error):
+    def run(argv, **kw):
+        if argv[1] == "-p":
+            raise error
+        return FakeClaude()(argv, **kw)
+
+    return run
+
+
+def test_a_failure_says_whether_the_call_may_have_been_billed(monkeypatch):
+    too_long = OSError(errno.E2BIG, "Argument list too long")
+    assert _refusal(_fails_with(too_long)) == ("failed", False)  # claude is there, but did not run
+    assert _refusal(_fails_with(FileNotFoundError("claude"))) == ("no_source", False)
+    assert _refusal(_fails_with(subprocess.TimeoutExpired("claude", 60))) == ("busy", True)
+
+    def answered_then_failed(*args, runner, **kwargs):
+        raise PermissionError("the call's folder cannot be removed")
+
+    monkeypatch.setattr("aix.claude_cli.claude_cli_complete", answered_then_failed)
+    assert _refusal() == ("failed", True)
