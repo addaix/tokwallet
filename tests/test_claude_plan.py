@@ -305,6 +305,10 @@ def test_a_failure_says_whether_the_call_may_have_been_billed(monkeypatch):
     [
         "null",
         "[]",
+        "{}",
+        '{"result": null, "total_cost_usd": 0.1}',
+        '{"result": [1], "total_cost_usd": 0.1}',
+        '{"result": "hi", "total_cost_usd": ""}',
         '{"result": "hi", "usage": [1]}',
         '{"result": "hi", "usage": {"input_tokens": "many"}}',
         '{"result": "hi", "usage": {"input_tokens": Infinity}}',
@@ -330,3 +334,12 @@ def test_a_reply_of_another_shape_is_a_call_of_unknown_cost(reply):
     assert e.value.code == "failed"
     (entry,) = ledger.values()
     assert entry["status"] == "refused" and entry["cost_unknown"] is True
+
+
+def test_a_reply_without_a_cost_is_answered_and_its_cost_is_not_made_up():
+    def run(argv, **kw):
+        out = json.dumps(PLAN) if argv[1:3] == ["auth", "status"] else '{"result": "hi"}'
+        return SimpleNamespace(stdout=out, stderr="", returncode=0)
+
+    spent = claude_plan(run=run, pace_s=0).call(Request("x"))
+    assert (spent.text, spent.cost) == ("hi", None)

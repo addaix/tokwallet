@@ -385,3 +385,48 @@ def test_a_known_cost_is_counted_as_before():
         w.spend("digest", "x")
     with pytest.raises(Refused):
         w.spend("digest", "x")
+
+
+@pytest.mark.filterwarnings("ignore:source 'a' did not say")
+@pytest.mark.parametrize("estimate", [None, lambda r: 0.0])
+@pytest.mark.parametrize("month_cap", [5, float("inf")])
+def test_no_cap_beside_it_keeps_a_dollar_cap_from_counting(estimate, month_cap):
+    source = Source("a", lambda r: Spent(text="text"), estimate=estimate)
+    cfg = config(caps=[{"usd": month_cap, "per": "month"}, {"usd": 1, "per": "day"}])
+    w = Wallet(cfg, kinds=kinds(), sources={"a": source}, ledger={}, now=at())
+    w.spend("digest", "x")
+    with pytest.raises(Refused) as e:
+        w.spend("digest", "x")
+    assert e.value.code == "no_credit"
+
+
+def test_a_refusal_that_was_billed_at_an_unknown_cost_uses_up_the_dollar_caps():
+    def declined(request):
+        raise Refused("declined", spent=Spent(text=""))
+
+    w = _unpriced(caps=[{"usd": 5, "per": "month"}], ledger={}, fn=declined)
+    with pytest.warns(UserWarning, match="count as reached"), pytest.raises(Refused) as e:
+        w.spend("digest", "x")
+    assert e.value.code == "declined"
+    with pytest.raises(Refused) as e:
+        w.spend("digest", "x")
+    assert e.value.code == "no_credit"
+
+
+@pytest.mark.parametrize("unit,unknown", [("usd", True), ("none", None)])
+def test_a_dollar_call_that_raised_is_recorded_as_of_unknown_cost(unit, unknown):
+    ledger = {}
+    source = Source("a", lambda r: {}["answer"], unit=unit)
+    w = Wallet(config(), kinds=kinds(), sources={"a": source}, ledger=ledger, now=at())
+    with pytest.raises(Refused):
+        w.spend("digest", "x")
+    (entry,) = ledger.values()
+    assert entry["status"] == "error" and entry.get("cost_unknown") is unknown
+
+
+@pytest.mark.filterwarnings("ignore:source 'a' did not say")
+def test_the_answer_carries_only_a_cost_that_is_an_amount():
+    w = _unpriced(
+        caps=[{"usd": 5, "per": "month"}], ledger={}, fn=lambda r: Spent(text="t", cost=float("nan"))
+    )
+    assert w.spend("digest", "x").cost is None

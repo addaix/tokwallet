@@ -314,7 +314,7 @@ def claude_plan(
             raise Refused("failed", "claude -p wrote no text", maybe_billed=True) from None
 
     def paced_call(request: Request) -> Spent:
-        from aix.claude_cli import claude_cli_complete, claude_cli_cost
+        from aix.claude_cli import claude_cli_complete
 
         check()
         wait = pace_s - (clock() - last[0])
@@ -335,9 +335,10 @@ def claude_plan(
                 claude=claude,
                 runner=start,
             )
-            usage = done.usage
-            cost = claude_cli_cost(done)
-            if not (math.isfinite(cost) and cost >= 0):
+            usage, cost = done.usage, done.raw.get("total_cost_usd")
+            if not isinstance(done.raw.get("result"), str):
+                raise ValueError("the reply holds no answer")
+            if cost is not None and not (math.isfinite(cost := float(cost)) and cost >= 0):
                 raise ValueError("the cost is not an amount")
             spent = Spent(
                 text=done.text if hasattr(done, "text") else done.texts[0],
