@@ -263,7 +263,9 @@ def claude_plan(
     waits its turn longer than ``timeout_s`` is ``busy``. Before the first call, and again
     every ``check_ttl_s``, the login is checked (:func:`claude_login`). A reply that says
     the plan's limit is reached is ``rate_limit``; a timeout is ``busy``; a lost login is
-    ``no_source``, for this call and the next ``check_ttl_s``; anything else ``failed``. ``run`` is the ``subprocess.run`` seam.
+    ``no_source``, for this call and the next ``check_ttl_s``; a ``claude`` that cannot be
+    run is ``no_source``; anything else ``failed``. ``claude`` is the command or path of
+    the CLI, for the login check and the calls alike; ``run`` is the ``subprocess.run`` seam.
 
     Defaults follow the provider's terms as read on 2026-12-18 (not legal advice): a plan
     drives one person's own scripts and jobs (``purposes`` personal and work), not work
@@ -294,6 +296,22 @@ def claude_plan(
         finally:
             one_at_a_time.release()
 
+    ran = [False]  # whether the call under way got as far as a ``claude`` that ran
+
+    def start(argv: Sequence[str], **kwargs: Any) -> Any:
+        """``run``, telling a ``claude`` that did not start from one that did."""
+        try:
+            done = (run or subprocess.run)(argv, **kwargs)
+            ran[0] = True
+            return done
+        except (FileNotFoundError, NotADirectoryError, PermissionError):
+            checked[0] = float("-inf")  # it could at the last check: look again
+            raise Refused("no_source", "claude cannot be run") from None
+        except OSError as e:  # the prompt is too long for a command line, no memory...
+            raise Refused("failed", f"claude did not start: {type(e).__name__}") from None
+        except UnicodeDecodeError:  # it answered, with something that is not text
+            raise Refused("failed", "claude -p wrote no text", maybe_billed=True) from None
+
     def paced_call(request: Request) -> Spent:
         from aix.claude_cli import claude_cli_complete, claude_cli_cost
 
@@ -306,12 +324,24 @@ def claude_plan(
         messages = [{"role": "system", "content": request.system}] if request.system else []
         messages.append({"role": "user", "content": request.prompt})
         extra = ("--effort", effort) if effort else ()
+        ran[0] = False
         try:
             done = claude_cli_complete(
-                messages, model=f"claude-cli/{model}", timeout=timeout_s, extra_args=extra, runner=run
+                messages,
+                model=f"claude-cli/{model}",
+                timeout=timeout_s,
+                extra_args=extra,
+                claude=claude,
+                runner=start,
             )
+        except Refused:
+            raise
         except subprocess.TimeoutExpired:
-            raise Refused("busy", f"claude -p took longer than {timeout_s:g} s") from None
+            detail = f"claude -p took longer than {timeout_s:g} s"
+            raise Refused("busy", detail, maybe_billed=True) from None
+        except (OSError, ValueError) as e:  # in the call's folder, or a prompt it cannot take
+            detail = f"around claude -p: {type(e).__name__}"
+            raise Refused("failed", detail, maybe_billed=ran[0]) from None
         except RuntimeError as e:
             said = str(e)
             if _LIMIT_WORDS.search(said):
@@ -319,7 +349,8 @@ def claude_plan(
             if _LOGIN_WORDS.search(said):
                 checked[0], lost[0] = float("-inf"), clock()
                 raise Refused("no_source", _LOGIN_GONE) from None
-            raise Refused("failed", "claude -p did not complete") from None
+            detail = "claude -p did not complete"
+            raise Refused("failed", detail, maybe_billed=ran[0]) from None
         finally:
             last[0] = clock()
         usage = done.usage

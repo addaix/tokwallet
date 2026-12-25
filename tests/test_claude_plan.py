@@ -1,5 +1,6 @@
 """The Claude plan source, with a stand-in for ``claude``: no process is started."""
 
+import errno
 import json
 import subprocess
 import sys
@@ -232,3 +233,68 @@ def test_a_lost_login_moves_the_next_call_to_the_next_source():
     assert e.value.code == "no_source"
     now[0] = 301.0
     plan.check()
+
+
+def test_the_cli_named_by_the_wallet_pays_for_the_call_it_was_checked_for():
+    fake = FakeClaude()
+    claude_plan(run=fake, claude="/opt/other/claude", pace_s=0).call(Request("hello"))
+    assert [argv[0] for argv, _ in fake.calls] == ["/opt/other/claude"] * 2  # check, call
+
+
+@pytest.mark.parametrize("gone", [FileNotFoundError, PermissionError])
+def test_a_cli_that_goes_away_after_the_check_is_refused_and_checked_again(gone):
+    fake, now = FakeClaude(), [0.0]
+
+    def run(argv, **kw):
+        if argv[1] == "-p":
+            raise gone(argv[0])
+        return fake(argv, **kw)
+
+    src = claude_plan(run=run, pace_s=0, clock=lambda: now[0])
+    for checks in (1, 2):
+        with pytest.raises(Refused) as e:
+            src.call(Request("hello"))
+        assert e.value.code == "no_source" and len(fake.calls) == checks
+
+
+def _refusal(run=None, **kwargs):
+    with pytest.raises(Refused) as e:
+        claude_plan(run=run or FakeClaude(), pace_s=0, **kwargs).call(Request("hello"))
+    return e.value.code, e.value.maybe_billed
+
+
+def _fails_with(error):
+    def run(argv, **kw):
+        if argv[1] == "-p":
+            raise error
+        return FakeClaude()(argv, **kw)
+
+    return run
+
+
+def test_a_failure_says_whether_the_call_may_have_been_billed(monkeypatch):
+    too_long = OSError(errno.E2BIG, "Argument list too long")
+    assert _refusal(_fails_with(too_long)) == ("failed", False)  # claude is there, but did not run
+    assert _refusal(_fails_with(FileNotFoundError("claude"))) == ("no_source", False)
+    assert _refusal(_fails_with(subprocess.TimeoutExpired("claude", 60))) == ("busy", True)
+
+    assert _refusal(_fails_with(ValueError("embedded null byte"))) == ("failed", False)
+    not_text = UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid start byte")
+    assert _refusal(_fails_with(not_text)) == ("failed", True)
+
+    def killed(argv, **kw):
+        if argv[1] == "-p":
+            return SimpleNamespace(returncode=137, stdout="", stderr="")
+        return FakeClaude()(argv, **kw)
+
+    assert _refusal(killed) == ("failed", True)
+
+    for call_made in (True, False):  # an error in the call's folder, after or before it
+
+        def fails(*args, runner, **kwargs):
+            if call_made:
+                runner(["claude", "-p"], input="")
+            raise PermissionError("the call's folder")
+
+        monkeypatch.setattr("aix.claude_cli.claude_cli_complete", fails)
+        assert _refusal() == ("failed", call_made)
