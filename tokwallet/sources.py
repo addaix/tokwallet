@@ -26,6 +26,7 @@ source's own error text is never passed on.
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import socket
@@ -313,7 +314,7 @@ def claude_plan(
             raise Refused("failed", "claude -p wrote no text", maybe_billed=True) from None
 
     def paced_call(request: Request) -> Spent:
-        from aix.claude_cli import claude_cli_complete, claude_cli_cost
+        from aix.claude_cli import claude_cli_complete
 
         check()
         wait = pace_s - (clock() - last[0])
@@ -334,12 +335,27 @@ def claude_plan(
                 claude=claude,
                 runner=start,
             )
+            usage, cost = done.usage, done.raw.get("total_cost_usd")
+            if not isinstance(done.raw.get("result"), str):
+                raise ValueError("the reply holds no answer")
+            if cost is not None and not (math.isfinite(cost := float(cost)) and cost >= 0):
+                raise ValueError("the cost is not an amount")
+            spent = Spent(
+                text=done.text if hasattr(done, "text") else done.texts[0],
+                source=id,
+                model=model,
+                input_tokens=int(getattr(usage, "prompt_tokens", 0) or 0),
+                output_tokens=int(getattr(usage, "completion_tokens", 0) or 0),
+                cost=cost,
+                unit="none",
+            )
         except Refused:
             raise
         except subprocess.TimeoutExpired:
             detail = f"claude -p took longer than {timeout_s:g} s"
             raise Refused("busy", detail, maybe_billed=True) from None
-        except (OSError, ValueError) as e:  # in the call's folder, or a prompt it cannot take
+        except (OSError, ValueError, TypeError, AttributeError, ArithmeticError) as e:
+            # in the call's folder, a prompt it cannot take, or a reply of another shape
             detail = f"around claude -p: {type(e).__name__}"
             raise Refused("failed", detail, maybe_billed=ran[0]) from None
         except RuntimeError as e:
@@ -353,16 +369,7 @@ def claude_plan(
             raise Refused("failed", detail, maybe_billed=ran[0]) from None
         finally:
             last[0] = clock()
-        usage = done.usage
-        return Spent(
-            text=done.text if hasattr(done, "text") else done.texts[0],
-            source=id,
-            model=model,
-            input_tokens=int(getattr(usage, "prompt_tokens", 0) or 0),
-            output_tokens=int(getattr(usage, "completion_tokens", 0) or 0),
-            cost=claude_cli_cost(done),
-            unit="none",
-        )
+        return spent
 
     return Source(
         id=id,

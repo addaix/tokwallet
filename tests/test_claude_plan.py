@@ -298,3 +298,48 @@ def test_a_failure_says_whether_the_call_may_have_been_billed(monkeypatch):
 
         monkeypatch.setattr("aix.claude_cli.claude_cli_complete", fails)
         assert _refusal() == ("failed", call_made)
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        "null",
+        "[]",
+        "{}",
+        '{"result": null, "total_cost_usd": 0.1}',
+        '{"result": [1], "total_cost_usd": 0.1}',
+        '{"result": "hi", "total_cost_usd": ""}',
+        '{"result": "hi", "usage": [1]}',
+        '{"result": "hi", "usage": {"input_tokens": "many"}}',
+        '{"result": "hi", "usage": {"input_tokens": Infinity}}',
+        '{"result": "hi", "total_cost_usd": "a lot"}',
+        '{"result": "hi", "total_cost_usd": NaN}',
+        '{"result": "hi", "total_cost_usd": -1}',
+        '{"result": "hi", "total_cost_usd": [1]}',
+    ],
+)
+def test_a_reply_of_another_shape_is_a_call_of_unknown_cost(reply):
+    def run(argv, **kw):
+        out = json.dumps(PLAN) if argv[1:3] == ["auth", "status"] else reply
+        return SimpleNamespace(stdout=out, stderr="", returncode=0)
+
+    ledger = {}
+    kinds = {"claude-plan": lambda sid, **kw: claude_plan(sid, run=run, pace_s=0, **kw)}
+    cfg = {
+        "sources": {"plan": {"kind": "claude-plan"}},
+        "grants": {"job": {"sources": ["plan"], "caps": [{"calls": 5, "per": "day"}]}},
+    }
+    with pytest.raises(Refused) as e:
+        Wallet(cfg, kinds=kinds, ledger=ledger).spend("job", "x")
+    assert e.value.code == "failed"
+    (entry,) = ledger.values()
+    assert entry["status"] == "refused" and entry["cost_unknown"] is True
+
+
+def test_a_reply_without_a_cost_is_answered_and_its_cost_is_not_made_up():
+    def run(argv, **kw):
+        out = json.dumps(PLAN) if argv[1:3] == ["auth", "status"] else '{"result": "hi"}'
+        return SimpleNamespace(stdout=out, stderr="", returncode=0)
+
+    spent = claude_plan(run=run, pace_s=0).call(Request("x"))
+    assert (spent.text, spent.cost) == ("hi", None)

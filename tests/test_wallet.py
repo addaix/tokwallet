@@ -329,3 +329,202 @@ def test_a_grant_that_is_off_is_not_refused():
     cfg, kw = _credits([{"usd": 5, "per": "month"}])
     cfg["grants"]["digest"]["off"] = True
     Wallet(cfg, **kw)
+
+
+# --- dollar calls whose cost is never known -----------------------------------------
+
+
+def _unpriced(*, caps, ledger, fn=lambda r: "text"):
+    plain = {"stub": lambda sid, **kw: callable_source(sid, fn, models=("small",))}
+    return Wallet(config(caps=caps), kinds=plain, ledger=ledger, now=at())
+
+
+@pytest.mark.filterwarnings("ignore:source 'a' did not say")
+def test_a_dollar_call_of_unknown_cost_uses_up_the_dollar_caps():
+    ledger = {}
+    caps = [{"usd": 5, "per": "month"}, {"usd": 1, "per": "day"}]
+    assert _unpriced(caps=caps, ledger=ledger).spend("digest", "x").text == "text"
+    w = _unpriced(caps=caps, ledger=ledger)  # as another process, on the same record
+    with pytest.raises(Refused) as e:
+        w.spend("digest", "x")
+    assert e.value.code == "no_credit" and len(ledger) == 1
+    assert all(c["used"] >= c["limit"] for c in w.status("digest")["digest"]["caps"])
+    (entry,) = ledger.values()
+    assert entry["cost"] is None and entry["cost_usd"] == 0.0  # the record invents no cost
+
+
+@pytest.mark.filterwarnings("ignore:source 'a' did not say")
+def test_a_calls_cap_lets_calls_of_unknown_cost_go_on():
+    ledger, usd = {}, {"usd": 5, "per": "month"}
+    _unpriced(caps=[usd], ledger=ledger).spend("digest", "x")
+    w = _unpriced(caps=[usd, {"calls": 2, "per": "day"}], ledger=ledger)  # the owner adds one
+    assert w.spend("digest", "x").text == "text"
+    assert w.status("digest")["digest"]["caps"][0]["used"] == 0
+    with pytest.raises(Refused) as e:
+        w.spend("digest", "x")
+    assert e.value.code == "rate_limit"
+
+
+@pytest.mark.filterwarnings("ignore:source 'a' did not say")
+@pytest.mark.parametrize("cost", [float("nan"), float("inf"), -3.0, "a lot"])
+def test_a_cost_that_is_not_an_amount_is_an_unknown_one(cost):
+    ledger = {}
+    w = _unpriced(
+        caps=[{"usd": 5, "per": "month"}], ledger=ledger, fn=lambda r: Spent(text="text", cost=cost)
+    )
+    assert w.spend("digest", "x").text == "text"
+    (entry,) = ledger.values()
+    assert entry["status"] == "done" and entry["cost_unknown"] is True and entry["cost_usd"] == 0.0
+    with pytest.raises(Refused):
+        w.spend("digest", "x")
+
+
+def test_a_known_cost_is_counted_as_before():
+    w = _unpriced(caps=[{"usd": 1, "per": "month"}], ledger={}, fn=lambda r: Spent(text="t", cost=0.4))
+    for _ in range(3):
+        w.spend("digest", "x")
+    with pytest.raises(Refused):
+        w.spend("digest", "x")
+
+
+@pytest.mark.filterwarnings("ignore:source 'a' did not say")
+@pytest.mark.parametrize("estimate", [None, lambda r: 0.0])
+@pytest.mark.parametrize("month_cap", [5, float("inf")])
+def test_no_cap_beside_it_keeps_a_dollar_cap_from_counting(estimate, month_cap):
+    source = Source("a", lambda r: Spent(text="text"), estimate=estimate)
+    cfg = config(caps=[{"usd": month_cap, "per": "month"}, {"usd": 1, "per": "day"}])
+    w = Wallet(cfg, kinds=kinds(), sources={"a": source}, ledger={}, now=at())
+    w.spend("digest", "x")
+    with pytest.raises(Refused) as e:
+        w.spend("digest", "x")
+    assert e.value.code == "no_credit"
+
+
+def test_a_refusal_that_was_billed_at_an_unknown_cost_uses_up_the_dollar_caps():
+    def declined(request):
+        raise Refused("declined", spent=Spent(text=""))
+
+    w = _unpriced(caps=[{"usd": 5, "per": "month"}], ledger={}, fn=declined)
+    with pytest.warns(UserWarning, match="count as reached"), pytest.raises(Refused) as e:
+        w.spend("digest", "x")
+    assert e.value.code == "declined"
+    with pytest.raises(Refused) as e:
+        w.spend("digest", "x")
+    assert e.value.code == "no_credit"
+
+
+@pytest.mark.parametrize("unit,unknown", [("usd", True), ("none", None)])
+def test_a_dollar_call_that_raised_is_recorded_as_of_unknown_cost(unit, unknown):
+    ledger = {}
+    source = Source("a", lambda r: {}["answer"], unit=unit)
+    w = Wallet(config(), kinds=kinds(), sources={"a": source}, ledger=ledger, now=at())
+    with pytest.raises(Refused):
+        w.spend("digest", "x")
+    (entry,) = ledger.values()
+    assert entry["status"] == "error" and entry.get("cost_unknown") is unknown
+
+
+@pytest.mark.filterwarnings("ignore:source 'a' did not say")
+def test_the_answer_carries_only_a_cost_that_is_an_amount():
+    w = _unpriced(
+        caps=[{"usd": 5, "per": "month"}], ledger={}, fn=lambda r: Spent(text="t", cost=float("nan"))
+    )
+    assert w.spend("digest", "x").cost is None
+
+
+class _Answer:
+    """An answer with the attributes of a Spent that is not one."""
+
+    text, cost = "text", 2.0
+
+
+class _OwnSpent(Spent):
+    def __init__(self, text):
+        super().__init__(text=text, cost=2.0)
+
+
+@pytest.mark.parametrize("answer", [_Answer(), _OwnSpent("text")])
+def test_an_answer_like_a_spent_is_counted(answer):
+    ledger = {}
+    source = Source("a", lambda r: answer)
+    cfg = config(caps=[{"usd": 5, "per": "month"}])
+    w = Wallet(cfg, kinds=kinds(), sources={"a": source}, ledger=ledger, now=at())
+    assert [w.spend("digest", "x").cost for _ in range(3)] == [2.0, 2.0, 2.0]
+    with pytest.raises(Refused) as e:
+        w.spend("digest", "x")
+    assert e.value.code == "no_credit"
+    assert [r["status"] for r in ledger.values()] == ["done"] * 3
+
+
+@pytest.mark.filterwarnings("ignore:source 'a' did not say")
+@pytest.mark.parametrize("answer", ["text", None, {"text": "t"}])
+def test_an_answer_of_another_type_is_of_unknown_cost(answer):
+    source = Source("a", lambda r: answer)
+    cfg = config(caps=[{"usd": 5, "per": "month"}])
+    w = Wallet(cfg, kinds=kinds(), sources={"a": source}, ledger={}, now=at())
+    assert w.spend("digest", "x").text == str(answer)
+    with pytest.raises(Refused) as e:
+        w.spend("digest", "x")
+    assert e.value.code == "no_credit"
+
+
+@pytest.mark.filterwarnings("ignore:source 'a' did not say")
+@pytest.mark.parametrize("estimate", [float("nan"), -1.0])
+def test_an_estimate_that_is_not_an_amount_is_none(estimate):
+    ledger = {}
+    source = Source("a", lambda r: Spent(text="text"), estimate=lambda r: estimate)
+    cfg = config(caps=[{"usd": 5, "per": "month"}])
+    w = Wallet(cfg, kinds=kinds(), sources={"a": source}, ledger=ledger, now=at())
+    w.spend("digest", "x")
+    assert [r["cost_usd"] for r in ledger.values()] == [0.0]
+    with pytest.raises(Refused) as e:
+        w.spend("digest", "x")
+    assert e.value.code == "no_credit"
+
+
+def test_an_endless_estimate_is_refused_before_the_call():
+    called = []
+    source = Source("a", called.append, estimate=lambda r: float("inf"))
+    cfg = config(caps=[{"usd": 5, "per": "month"}])
+    with pytest.raises(Refused) as e:
+        Wallet(cfg, kinds=kinds(), sources={"a": source}, ledger={}, now=at()).spend("digest", "x")
+    assert e.value.code == "no_credit" and not called
+
+
+@pytest.mark.parametrize("cost", [None, float("nan")])
+@pytest.mark.parametrize("refuses", [True, False])
+def test_a_warning_that_cannot_be_shown_changes_nothing(monkeypatch, refuses, cost):
+    def call(request):
+        if refuses:
+            raise Refused("declined", spent=Spent(text="", cost=cost))
+        return Spent(text="text", cost=cost)
+
+    def broken(*args, **kwargs):
+        raise RuntimeError("no place to show it")
+
+    monkeypatch.setattr(warnings, "showwarning", broken)
+    warnings.simplefilter("always")
+    ledger = {}
+    w = _unpriced(caps=[{"usd": 5, "per": "month"}], ledger=ledger, fn=call)
+    if refuses:
+        with pytest.raises(Refused) as e:
+            w.spend("digest", "x")
+        assert e.value.code == "declined"
+    else:
+        assert w.spend("digest", "x").text == "text"
+    assert [r["status"] for r in ledger.values()] == ["refused" if refuses else "done"]
+    with pytest.raises(Refused) as e:
+        w.spend("digest", "x")
+    assert e.value.code == "no_credit"
+
+
+def test_a_free_call_without_a_cost_is_recorded_so_and_goes_on():
+    ledger = {}
+    source = Source("a", lambda r: Spent(text="text", unit="none"), unit="none")
+    cfg = config(caps=[{"usd": 5, "per": "month"}])
+    w = Wallet(cfg, kinds=kinds(), sources={"a": source}, ledger=ledger, now=at())
+    for _ in range(2):
+        with pytest.warns(UserWarning) as said:
+            w.spend("digest", "x")
+        assert "count as reached" not in str(said[0].message)
+    assert [r["cost_unknown"] for r in ledger.values()] == [True, True]
