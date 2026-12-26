@@ -623,3 +623,72 @@ def test_token_counts_are_recorded_as_whole_numbers(tokens, kept):
     for found in (spent.input_tokens, spent.output_tokens, entry["input_tokens"], entry["output_tokens"]):
         assert found == kept and type(found) is int
     assert entry["status"] == "done"
+
+
+@pytest.mark.parametrize("fails", [False, True])
+@pytest.mark.parametrize("unit,estimate", [("usd", 0.25), ("none", None), ("credits", None)])
+def test_only_dollar_calls_without_an_estimate_stand_for_a_share(unit, estimate, fails):
+    ledger, during = {}, []
+
+    def fn(request):
+        during.extend(dict(row) for row in ledger.values())
+        if fails:
+            raise TimeoutError
+        return Spent(text="t", cost=0.1, unit=unit)
+
+    source = Source("a", fn, unit=unit, estimate=estimate and (lambda r: estimate))
+    caps = [{"usd": 1, "per": "day"}, {"calls": 9, "per": "day"}]
+    w = Wallet(config(caps=caps), kinds=kinds(), sources={"a": source}, ledger=ledger, now=at())
+    with contextlib.suppress(Refused):
+        w.spend("digest", "x")
+    for row in (*during, *ledger.values()):
+        assert "cost_is_lower_bound" not in row and "proposed_cost_usd" not in row
+    assert during[0]["cost_usd"] == (estimate or 0.0)
+
+
+@pytest.mark.parametrize("usd", [0.21, 0.7, 1, 5])  # a third of 0.21, three times, falls short of it
+@pytest.mark.parametrize("estimate", [None, lambda r: 0.0])
+def test_three_shares_reach_the_cap(usd, estimate):
+    source = Source("a", _down, estimate=estimate)
+    cfg = config(caps=[{"usd": usd, "per": "day"}])
+    w = Wallet(cfg, kinds=kinds(), sources={"a": source}, ledger={}, now=at())
+    assert [_refused_code(w) for _ in range(4)] == ["failed"] * 3 + ["no_credit"]
+    with pytest.raises(Refused) as e:
+        w.spend("digest", "x")
+    assert "cost is not known" in e.value.detail  # nothing is known to be spent
+
+
+def test_a_cap_reached_by_known_costs_says_nothing_of_unknown_ones():
+    w = _unpriced(caps=[{"usd": 1, "per": "day"}], ledger={}, fn=lambda r: Spent(text="t", cost=1.0))
+    w.spend("digest", "x")
+    with pytest.raises(Refused) as e:
+        w.spend("digest", "x")
+    assert e.value.code == "no_credit" and "not known" not in e.value.detail
+
+
+def test_a_refusal_of_one_s_own_making_is_recorded_with_its_cost():
+    class Own(Refused):
+        def __init__(self):
+            self.code, self.spent = "declined", Spent(text="", cost=0.2)
+
+    def fn(request):
+        raise Own
+
+    ledger = {}
+    w = _unpriced(caps=[{"usd": 1, "per": "day"}], ledger=ledger, fn=fn)
+    assert _refused_code(w) == "declined"
+    (row,) = ledger.values()
+    assert row["status"] == "refused" and row["cost_usd"] == 0.2
+
+
+def test_an_answer_is_not_lost_for_a_count_that_cannot_be_read():
+    class Odd:
+        def __float__(self):
+            raise RuntimeError
+
+    ledger = {}
+    answer = Spent(text="paid", cost=0.2, input_tokens=Odd())
+    w = _unpriced(caps=[{"usd": 1, "per": "day"}], ledger=ledger, fn=lambda r: answer)
+    assert w.spend("digest", "x").text == "paid"
+    (row,) = ledger.values()
+    assert row["cost_usd"] == 0.2 and row["input_tokens"] == 0

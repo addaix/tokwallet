@@ -94,7 +94,7 @@ def _amount(cost: Any) -> Optional[float]:
     """``cost`` as an amount a cap can count, or None: not a number, endless or negative."""
     try:
         amount = float(cost)
-    except (TypeError, ValueError, OverflowError):
+    except Exception:  # whatever a source put there, its answer is not lost for it
         return None
     return amount if math.isfinite(amount) and amount >= 0 else None
 
@@ -312,7 +312,16 @@ class Wallet:
                 GateRequest(principal=consumer, ledger=self.ledger, now=now, proposed_cost_usd=proposed)
             )
             if not decision.allow:
-                raise Refused(code, decision.reason)
+                raise Refused(code, decision.reason + self._unknown_part(consumer, cap, now))
+
+    def _unknown_part(self, consumer: str, cap: Cap, now: datetime) -> str:
+        """For the owner's logs: whether a dollar cap was reached by costs nobody knows."""
+        if cap.usd is None:
+            return ""
+        known = self.ledger.spend_since(consumer, _period_bounds(now, cap.per)[0])
+        if known >= float(cap.usd):
+            return ""
+        return f" ({known:.2f} USD of it known; the rest stands for calls whose cost is not known)"
 
     # ------------------------------------------------------------------ spending
     def spend(
@@ -340,7 +349,8 @@ class Wallet:
         a cost, and only dollar caps limit the grant, the answer is returned and the caps of
         the period count as reached: a calls cap in the grant lets such calls go on. While
         such a call runs, and when it fails, it counts as a third of the smallest dollar cap,
-        so at most three run side by side, and three failures stop the grant for the period.
+        so at most three run side by side (a fourth is refused, not queued), and three
+        failures stop the grant for the period.
         """
         grant = self.grant(consumer)
         page = origin is not None
@@ -377,7 +387,7 @@ class Wallet:
             spent = _answer(src.call(request))
         except Refused as e:
             billed, refused = {"cost_usd": 0.0}, None
-            maybe_billed = e.maybe_billed
+            maybe_billed = getattr(e, "maybe_billed", False)
             try:
                 refused = None if e.spent is None else _answer(e.spent)
             except Exception:  # it says that it was billed, but cannot be read
