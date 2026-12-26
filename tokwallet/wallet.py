@@ -109,7 +109,8 @@ def _answer(out: Any) -> Spent:
         return Spent(text=str(out))
     values = {f.name: getattr(out, f.name, f.default) for f in fields(Spent) if f.name != "text"}
     tokens = {k: int(_amount(values[k]) or 0) for k in ("input_tokens", "output_tokens")}
-    return Spent(text=out.text, **{**values, **tokens, "cost": _amount(values["cost"])})
+    model = None if values["model"] is None else str(values["model"])
+    return Spent(text=out.text, **{**values, **tokens, "model": model, "cost": _amount(values["cost"])})
 
 
 def _only_dollars_limit(grant: Grant) -> bool:
@@ -312,16 +313,15 @@ class Wallet:
                 GateRequest(principal=consumer, ledger=self.ledger, now=now, proposed_cost_usd=proposed)
             )
             if not decision.allow:
-                raise Refused(code, decision.reason + self._unknown_part(consumer, cap, now))
+                raise Refused(code, decision.reason + self._unknown_part(consumer, grant, cap, now))
 
-    def _unknown_part(self, consumer: str, cap: Cap, now: datetime) -> str:
-        """For the owner's logs: whether a dollar cap was reached by costs nobody knows."""
-        if cap.usd is None:
+    def _unknown_part(self, consumer: str, grant: Grant, cap: Cap, now: datetime) -> str:
+        """For the owner's logs: how much of what a dollar cap counts stands for unknown costs."""
+        if cap.usd is None or not _only_dollars_limit(grant):
             return ""
-        known = self.ledger.spend_since(consumer, _period_bounds(now, cap.per)[0])
-        if known >= float(cap.usd):
-            return ""
-        return f" ({known:.2f} USD of it known; the rest stands for calls whose cost is not known)"
+        recorded = self.ledger.spend_since(consumer, _period_bounds(now, cap.per)[0])
+        unknown = self._cap_state(consumer, grant, cap, now)["used"] - recorded
+        return f" ({unknown:.2f} USD of it stands for calls whose cost is not known)" if unknown > 0 else ""
 
     # ------------------------------------------------------------------ spending
     def spend(
@@ -387,8 +387,10 @@ class Wallet:
             spent = _answer(src.call(request))
         except Refused as e:
             billed, refused = {"cost_usd": 0.0}, None
-            maybe_billed = getattr(e, "maybe_billed", False)
+            code = getattr(e, "code", None)
+            code = code if isinstance(code, str) else "failed"
             try:
+                maybe_billed = getattr(e, "maybe_billed", False)
                 refused = None if e.spent is None else _answer(e.spent)
             except Exception:  # it says that it was billed, but cannot be read
                 maybe_billed = True
@@ -396,7 +398,7 @@ class Wallet:
                 billed = self._spent_fields(src, refused, chosen, held=held, grant=grant)
             elif maybe_billed:  # may have been billed: keep the worst case
                 billed = {"cost_usd": held or 0.0, "cost_unknown": True, **unpriced}
-            self.ledger.record({**entry, **billed, "status": "refused", "code": e.code})
+            self.ledger.record({**entry, **billed, "status": "refused", "code": code})
             if refused is not None:
                 self._warn_uncounted(src, grant, refused, held=held)
             raise

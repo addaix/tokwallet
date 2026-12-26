@@ -666,6 +666,56 @@ def test_a_cap_reached_by_known_costs_says_nothing_of_unknown_ones():
     assert e.value.code == "no_credit" and "not known" not in e.value.detail
 
 
+@pytest.mark.parametrize("calls_cap", [[], [{"calls": 9, "per": "day"}]])
+@pytest.mark.parametrize("estimate,before", [(1.5, 0), (0.6, 1)])
+def test_a_call_refused_for_its_estimate_says_nothing_of_unknown_costs(estimate, before, calls_cap):
+    source = Source("a", lambda r: Spent(text="t", cost=0.6), estimate=lambda r: estimate)
+    cfg = config(caps=[{"usd": 1, "per": "day"}, *calls_cap])
+    w = Wallet(cfg, kinds=kinds(), sources={"a": source}, ledger={}, now=at())
+    for _ in range(before):
+        w.spend("digest", "x")
+    with pytest.raises(Refused) as e:
+        w.spend("digest", "x")
+    assert e.value.code == "no_credit" and "not known" not in e.value.detail
+
+
+@pytest.mark.parametrize("refuses", [False, True])
+def test_a_model_name_of_another_type_is_recorded_as_text(refuses):
+    class Name:
+        def __str__(self):
+            return "small-2"
+
+    answer, ledger = Spent(text="t", cost=0.2, model=Name()), _JsonRows()
+
+    def fn(request):
+        if refuses:
+            raise Refused("declined", spent=answer)
+        return answer
+
+    with contextlib.suppress(Refused):
+        _unpriced(caps=[{"usd": 1, "per": "day"}], ledger=ledger, fn=fn).spend("digest", "x")
+    (row,) = ledger.values()
+    assert row["model"] == "small-2" and row["cost_usd"] == 0.2
+    assert row["status"] == ("refused" if refuses else "done")
+
+
+def test_a_refusal_without_a_code_of_its_own_is_recorded():
+    class Bare(Refused):
+        def __init__(self):
+            pass
+
+        maybe_billed = property(lambda self: {}["billed"], lambda self, value: None)
+
+    def fn(request):
+        raise Bare
+
+    ledger = _JsonRows()
+    with pytest.raises(Refused):
+        _unpriced(caps=[{"usd": 1, "per": "day"}], ledger=ledger, fn=fn).spend("digest", "x")
+    (row,) = ledger.values()
+    assert (row["status"], row["code"], row["cost_unknown"]) == ("refused", "failed", True)
+
+
 def test_a_refusal_of_one_s_own_making_is_recorded_with_its_cost():
     class Own(Refused):
         def __init__(self):
