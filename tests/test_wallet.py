@@ -1,8 +1,10 @@
 """The wallet: grants, caps, the record, purposes and pages, on invented data."""
 
+import contextlib
 import json
 import warnings
 from datetime import datetime, timezone
+from decimal import Decimal
 
 import pytest
 
@@ -528,3 +530,96 @@ def test_a_free_call_without_a_cost_is_recorded_so_and_goes_on():
             w.spend("digest", "x")
         assert "count as reached" not in str(said[0].message)
     assert [r["cost_unknown"] for r in ledger.values()] == [True, True]
+
+
+def _down(request):
+    raise TimeoutError
+
+
+def _refused_code(wallet):
+    with pytest.raises(Refused) as e:
+        wallet.spend("digest", "x")
+    return e.value.code
+
+
+def _maybe_billed(request):
+    raise Refused("busy", maybe_billed=True)
+
+
+class _Unreadable(Refused):
+    """A refusal that was billed, but whose ``spent`` cannot be read."""
+
+    spent = property(lambda self: {}["spent"], lambda self, value: None)
+
+
+def _unreadable(request):
+    raise _Unreadable("declined")
+
+
+@pytest.mark.parametrize("fn,code", [(_down, "failed"), (_maybe_billed, "busy"), (_unreadable, "declined")])
+def test_three_failed_calls_of_unknown_cost_stop_the_smallest_dollar_cap(fn, code):
+    ledger = {}
+    caps = [{"usd": 5, "per": "month"}, {"usd": 0.7, "per": "day"}]
+    w = _unpriced(caps=caps, ledger=ledger, fn=fn)
+    assert [_refused_code(w) for _ in range(4)] == [code] * 3 + ["no_credit"]
+    assert len(ledger) == 3 and all(r["cost_usd"] == 0.0 for r in ledger.values())
+    assert {r["status"] for r in ledger.values()} == {"error" if fn is _down else "refused"}
+    month, day = w.status("digest")["digest"]["caps"]
+    assert day["used"] >= day["limit"] and month["used"] < month["limit"]
+    w.now = at(day=19)
+    assert _refused_code(w) == code  # the day is over
+
+
+def test_a_calls_cap_lets_failed_calls_go_on():
+    caps = [{"usd": 5, "per": "month"}, {"calls": 5, "per": "day"}]
+    w = _unpriced(caps=caps, ledger={}, fn=_down)
+    assert [_refused_code(w) for _ in range(6)] == ["failed"] * 5 + ["rate_limit"]
+
+
+def test_a_refusal_that_was_not_billed_counts_for_nothing():
+    def fn(request):
+        raise Refused("busy")
+
+    w = _unpriced(caps=[{"usd": 5, "per": "month"}], ledger={}, fn=fn)
+    assert {_refused_code(w) for _ in range(9)} == {"busy"}
+    assert w.status("digest")["digest"]["caps"][0]["used"] == 0
+
+
+@pytest.mark.parametrize("caps,inside", [([], 3), ([{"calls": 5, "per": "day"}], 5)])
+def test_calls_without_an_estimate_that_run_side_by_side(caps, inside):
+    """Each call starts the next one before it answers, so all of them run at once."""
+    ledger, running = {}, []
+
+    def nested(request):
+        running.append(request)
+        with contextlib.suppress(Refused):
+            w.spend("digest", "x")
+        return Spent(text="t", cost=0.01)
+
+    w = _unpriced(caps=[{"usd": 1, "per": "month"}, *caps], ledger=ledger, fn=nested)
+    w.spend("digest", "x")
+    assert len(running) == len(ledger) == inside
+    # once answered, they count for what they cost
+    assert w.status("digest")["digest"]["caps"][0]["used"] == pytest.approx(0.01 * inside)
+
+
+class _JsonRows(dict):
+    """A store that, like files of JSON, takes only what JSON can write."""
+
+    def __setitem__(self, key, row):
+        super().__setitem__(key, json.loads(json.dumps(row, allow_nan=False)))
+
+
+@pytest.mark.parametrize(
+    "tokens,kept", [(Decimal(7), 7), (7.0, 7), (None, 0), (float("nan"), 0), (-1, 0), ("many", 0)]
+)
+def test_token_counts_are_recorded_as_whole_numbers(tokens, kept):
+    answer = Spent(text="t", cost=0.01, input_tokens=tokens, output_tokens=tokens)
+    ledger = _JsonRows()
+    spent = _unpriced(caps=[{"usd": 1, "per": "day"}], ledger=ledger, fn=lambda r: answer).spend(
+        "digest", "x"
+    )
+    (entry,) = ledger.values()
+    for found in (spent.input_tokens, spent.output_tokens, entry["input_tokens"], entry["output_tokens"]):
+        assert found == kept and type(found) is int
+    assert entry["status"] == "done"

@@ -45,6 +45,10 @@ from tokwallet.sources import SOURCE_KINDS, Refused, Request, Source, Spent
 
 DFLT_LEDGER_DIR = "~/.local/share/tokwallet/ledger"
 
+#: Where only dollars limit a grant: how many calls that nobody can price (no estimate, and
+#: running, failed or cut short) use up its smallest ``usd`` cap.
+UNPRICED_CALLS = 3
+
 
 def _period_bounds(now: datetime, per: str) -> tuple[datetime, datetime]:
     """The calendar ``per`` (UTC) holding ``now``: its start and the next one's."""
@@ -96,18 +100,30 @@ def _amount(cost: Any) -> Optional[float]:
 
 
 def _answer(out: Any) -> Spent:
-    """What a source returned, as a plain :class:`Spent` whose cost is an amount or None.
+    """What a source returned, as a plain :class:`Spent` whose cost is an amount or None,
+    and whose token counts are whole numbers.
 
     The call is over and may be paid for, so an answer of another shape is kept as its text.
     """
     if not hasattr(out, "text"):
         return Spent(text=str(out))
     values = {f.name: getattr(out, f.name, f.default) for f in fields(Spent) if f.name != "text"}
-    return Spent(text=out.text, **{**values, "cost": _amount(values["cost"])})
+    tokens = {k: int(_amount(values[k]) or 0) for k in ("input_tokens", "output_tokens")}
+    return Spent(text=out.text, **{**values, **tokens, "cost": _amount(values["cost"])})
 
 
 def _only_dollars_limit(grant: Grant) -> bool:
     return all(c.calls is None for c in grant.caps)
+
+
+def _dollar_limits(grant: Grant) -> list[float]:
+    return [float(c.usd) for c in grant.caps if c.usd is not None and math.isfinite(c.usd)]
+
+
+def _at_most(dollars: float) -> dict:
+    """The marks of a row whose cost is unknown: a grant that only dollars limit counts it
+    as ``dollars``, any other at its ``cost_usd``."""
+    return {"cost_is_lower_bound": True, "proposed_cost_usd": dollars}
 
 
 class Wallet:
@@ -126,7 +142,8 @@ class Wallet:
     never count: a ``config`` mapping is refused, a file loads with a warning. Where only
     dollars limit a grant, a dollar call that is answered without its cost (or refused, as
     billed without saying how much), and had no estimate (or one of 0), uses up the
-    ``usd`` caps of its period, since nothing can tell what is left of them. Only a calls cap limits calls that fail, or run side by side, without one.
+    ``usd`` caps of its period, since nothing can tell what is left of them. One that is
+    running, or that failed, counts as a third (:data:`UNPRICED_CALLS`) of the smallest.
     """
 
     def __init__(
@@ -321,7 +338,9 @@ class Wallet:
         while the call runs, so concurrent calls cannot together cross a cap; the record
         then gets the call's real cost. When a dollar source gives neither an estimate nor
         a cost, and only dollar caps limit the grant, the answer is returned and the caps of
-        the period count as reached: a calls cap in the grant lets such calls go on.
+        the period count as reached: a calls cap in the grant lets such calls go on. While
+        such a call runs, and when it fails, it counts as a third of the smallest dollar cap,
+        so at most three run side by side, and three failures stop the grant for the period.
         """
         grant = self.grant(consumer)
         page = origin is not None
@@ -348,18 +367,25 @@ class Wallet:
             "status": "started",
             "cost_usd": held or 0.0,  # the worst case, held until the call ends
         }
+        unpriced: dict = {}  # no worst case to hold: a share of the smallest cap instead
+        if src.unit == "usd" and not held:
+            unpriced = _at_most(min(_dollar_limits(grant), default=0.0) / UNPRICED_CALLS * (1 + 1e-9))
         with self._thread_lock, _file_lock(self._lock_path):
             self._gate(consumer, grant, now, proposed=held)
-            self.ledger.record(entry)
+            self.ledger.record({**entry, **unpriced})
         try:
             spent = _answer(src.call(request))
         except Refused as e:
             billed, refused = {"cost_usd": 0.0}, None
-            if e.spent is not None:  # refused, but billed (a model's refusal)
-                refused = _answer(e.spent)
+            maybe_billed = e.maybe_billed
+            try:
+                refused = None if e.spent is None else _answer(e.spent)
+            except Exception:  # it says that it was billed, but cannot be read
+                maybe_billed = True
+            if refused is not None:  # refused, but billed (a model's refusal)
                 billed = self._spent_fields(src, refused, chosen, held=held, grant=grant)
-            elif e.maybe_billed:  # may have been billed: keep the worst case
-                billed = {"cost_usd": held or 0.0, "cost_unknown": True}
+            elif maybe_billed:  # may have been billed: keep the worst case
+                billed = {"cost_usd": held or 0.0, "cost_unknown": True, **unpriced}
             self.ledger.record({**entry, **billed, "status": "refused", "code": e.code})
             if refused is not None:
                 self._warn_uncounted(src, grant, refused, held=held)
@@ -369,7 +395,8 @@ class Wallet:
         else:
             failure = None
         if failure is not None:
-            marks = {"cost_unknown": True} if src.unit == "usd" else {}  # it may have been billed
+            # it may have been billed
+            marks = {"cost_unknown": True, **unpriced} if src.unit == "usd" else {}
             self.ledger.record({**entry, **marks, "status": "error", "code": "failed"})
             raise Refused("failed", failure)
         counted = self._spent_fields(src, spent, chosen, held=held, grant=grant)
@@ -407,9 +434,7 @@ class Wallet:
         if spent.cost is None and src.unit == "usd":
             cost = held or 0.0  # keep the worst case, if there is one
             if not held:  # else it can have cost all that the caps allow
-                limits = [float(c.usd) for c in grant.caps if c.usd is not None]
-                most = max(filter(math.isfinite, limits), default=0.0)
-                marks.update(cost_is_lower_bound=True, proposed_cost_usd=most)
+                marks.update(_at_most(max(_dollar_limits(grant), default=0.0)))
         return {
             **marks,
             "model": spent.model or chosen,
